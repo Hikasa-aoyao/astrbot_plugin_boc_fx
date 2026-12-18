@@ -1,0 +1,77 @@
+{
+  "enabled": {
+    "description": "启用插件总开关",
+    "type": "bool",
+    "default": true,
+    "hint": "关闭后 /fx 指令与 query_boc_fx 工具均不可用：指令会提示插件未启用，LLM 请求前也会移除该工具。"
+  },
+  "admin_only": {
+    "description": "仅插件管理员可触发",
+    "type": "bool",
+    "default": false,
+    "hint": "关闭时全员可触发；开启后仅 AstrBot 原生管理员及下方额外插件管理员可触发 /fx 指令与 LLM 工具。"
+  },
+  "plugin_admin_ids": {
+    "description": "额外插件管理员 ID 列表",
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "default": [],
+    "hint": "填写额外的插件管理员 ID（如 QQ 号），每项一个。AstrBot 原生管理员默认自动拥有本插件管理员权限，无需重复填写；可在此添加非 AstrBot 全局管理员作为本插件管理员，实现独立白名单而不越权调用其他插件。"
+  },
+  "currency_scope": {
+    "description": "可查询币种范围",
+    "type": "string",
+    "options": [
+      "全部 45 币种",
+      "仅常用币种列表"
+    ],
+    "default": "全部 45 币种",
+    "hint": "选择「全部 45 币种」时可查询中行全部挂牌币种；选择「仅常用币种列表」时仅允许查询下方「默认常用币种列表」中的币种，适用于只关心主流币种的场景。"
+  },
+  "default_currencies": {
+    "description": "默认常用币种列表",
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "default": [
+      "JPY",
+      "USD",
+      "EUR",
+      "HKD",
+      "GBP",
+      "AUD",
+      "CAD",
+      "SGD",
+      "CHF",
+      "KRW"
+    ],
+    "hint": "填写币种代码（如 JPY、USD）或中文名，每项一个。用于 /fx 无参数速览，以及在「仅常用币种列表」模式下作为可查询范围；留空时恢复为内置的 10 个常用币种。"
+  },
+  "include_cash_and_middle": {
+    "description": "同时展示现钞价与中行折算价",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭，仅展示银行现汇买入价与现汇卖出价；开启后会额外展示现钞买入价、现钞卖出价与中行折算价。"
+  },
+  "fallback_to_cash_when_no_spot": {
+    "description": "无现汇牌价时附注现钞参考",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，新台币、越南盾等中行仅报现钞价的币种会显式标注「中行无现汇牌价，以下为现钞参考」并展示现钞参考价；换算时也会标明按现钞参考价计算，绝不冒充现汇价。关闭后仅提示无现汇牌价，拒绝按现汇口径或现钞参考价混算。"
+  },
+  "cache_ttl_seconds": {
+    "description": "内存缓存时长（秒）",
+    "type": "int",
+    "default": 60,
+    "hint": "同一缓存有效期内重复查询直接复用内存中的牌价，避免频繁请求中行官网。实时抓取失败时会自动回退最近一次成功缓存并标注数据时间；设为 0 表示每次查询都重新抓取。"
+  },
+  "request_timeout_seconds": {
+    "description": "请求中行官网超时（秒）",
+    "type": "int",
+    "default": 10,
+    "hint": "单次请求中国银行官网的最长等待秒数，建议 5–20 秒。超时或网络异常时会尝试回退最近一次成功缓存。"
+  }
+}
