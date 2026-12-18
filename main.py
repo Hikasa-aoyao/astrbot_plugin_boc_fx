@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import unicodedata
 from collections.abc import Callable
@@ -14,6 +15,7 @@ from astrbot.api import AstrBotConfig, logger, star
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import ProviderRequest
 from astrbot.core.message import components as Comp
+from astrbot.core.message.message_event_result import MessageChain
 
 try:
     from .boc_client import (
@@ -86,8 +88,17 @@ LIST_COMMANDS = frozenset({"list", "列表", "币种", "币种列表", "ls"})
 HISTORY_MARKERS = frozenset({"历史", "走势", "历史牌价", "走势图", "history"})
 SPOT_OUTPUT_MODES = ("仅图片", "仅文字", "文字 + 图片")
 HISTORY_OUTPUT_MODES = ("仅图片", "仅文字", "自动（超行数出图）", "文字 + 图片")
+CONVERT_OUTPUT_MODES = ("仅图片", "仅文字", "文字 + 图片")
+HELP_OUTPUT_MODES = ("仅图片", "仅文字", "文字 + 图片")
 DEFAULT_SPOT_OUTPUT_MODE = "仅图片"
 DEFAULT_HISTORY_OUTPUT_MODE = "仅图片"
+DEFAULT_CONVERT_OUTPUT_MODE = "仅图片"
+DEFAULT_HELP_OUTPUT_MODE = "仅图片"
+CARD_THEME_DARK = "深色金融"
+CARD_THEME_LIGHT = "浅色简约"
+DEFAULT_CARD_THEME = CARD_THEME_DARK
+TEXT_FORCE_MARKERS = frozenset({"文字", "text"})
+WEEK_AMOUNT_RE = re.compile(r"^(\d+)[wW]$")
 FX_SWITCH_LEGACY_KEYS = {
     "overview": "allow_cmd_overview",
     "single": "allow_cmd_single",
@@ -112,7 +123,15 @@ CONNECTORS = frozenset(
 TOKEN_SPLIT_RE = re.compile(r"[\s,，、;；/|]+")
 SLASH_DATE_RE = re.compile(r"(?<!\d)(\d{4})/(\d{1,2})/(\d{1,2})(?!\d)")
 THOUSANDS_RE = re.compile(r"(?<=\d),(?=\d{3}(?:\D|$))")
-AMOUNT_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
+AMOUNT_RE = re.compile(r"^([+-]?(?:\d+(?:\.\d*)?|\.\d+))(k|K|千|万|w|W)?$")
+AMOUNT_UNIT_MULTIPLIERS: dict[str, Decimal] = {
+    "k": Decimal(1000),
+    "K": Decimal(1000),
+    "千": Decimal(1000),
+    "万": Decimal(10000),
+    "w": Decimal(10000),
+    "W": Decimal(10000),
+}
 
 
 @dataclass(frozen=True)
@@ -121,40 +140,100 @@ class FxReply:
     image_path: Path | None = None
     with_text: bool = False
 
-HELP_TEXT = """中国银行外汇牌价查询 · 使用说明
+HELP_TITLE = "中国银行外汇牌价查询 · 使用说明"
+HELP_EMPTY_TEXT = (
+    "中国银行外汇牌价查询 · 使用说明\n\n"
+    "当前暂无可用的查询指令：指令开关均已被关闭，仅插件管理员可用。\n"
+    "如需使用，请联系插件管理员调整「插件配置 → 指令开关」中的开关。"
+)
+HELP_SECTION_TEMPLATES: tuple[
+    tuple[str, tuple[tuple[str, str, str], ...]], ...
+] = (
+    (
+        "实时牌价查询",
+        (
+            ("overview", "{p}fx", "查看常用币种速览"),
+            ("single", "{p}fx 日汇", "查看单个币种牌价"),
+            ("multi", "{p}fx 日汇 美汇", "同时查看多个币种"),
+            ("list", "{p}fx list", "查看当前可查询的币种"),
+        ),
+    ),
+    (
+        "历史牌价与走势",
+        (
+            (
+                "history",
+                "{p}fx 日汇 1w",
+                "查看近 1 周历史牌价与走势（支持 3d/7d/1w/4w/1m/1y/2y）",
+            ),
+            (
+                "history",
+                "{p}fx 日汇 2026-12-01",
+                "查看指定日期历史牌价（支持 12-01/昨天/前天）",
+            ),
+            (
+                "history",
+                "{p}fx 日汇 1m 文字",
+                "尾部加「文字」可临时输出纯文本",
+            ),
+        ),
+    ),
+    (
+        "现汇金额换算",
+        (
+            (
+                "convert",
+                "{p}fx 10000 日汇",
+                "外币兑人民币（支持 1万 / 5万 / 2.5k / 1.5w）",
+            ),
+            ("convert", "{p}fx 500 人民币 日汇", "人民币购汇"),
+            ("convert", "{p}fx 100 usd -> jpy", "外币交叉换算"),
+        ),
+    ),
+)
 
-【查询牌价】
-/fx                查看常用币种速览
-/fx 日汇            查看单个币种牌价
-/fx 日汇 美汇       同时查看多个币种
-/fx list           查看当前可查询的币种
 
-【历史牌价与走势】
-/fx 日汇 1w             查看近 1 周历史牌价与走势
-/fx 日汇 1m             查看近 1 个月历史牌价与走势
-/fx 日汇 1y             查看近 1 年历史牌价与走势
-/fx 日汇 2026-12-01     查看指定日期历史牌价
-/fx 日汇 昨天           查看昨天历史牌价
-/fx 历史 日汇 1w        显式指定历史模式
-支持 3d / 7d / 1w / 4w / 1m / 30m / 1y / 2y 等跨度，以及 YYYY-MM-DD、YYYY/MM/DD、MM-DD、昨天、前天。
+def make_help_sections(
+    prefix: str = "/", allowed: set[str] | None = None
+) -> list[dict[str, Any]]:
+    safe_prefix = prefix or "/"
+    sections: list[dict[str, Any]] = []
+    for title, items in HELP_SECTION_TEMPLATES:
+        built: list[dict[str, str]] = []
+        for switch_key, command_template, description in items:
+            if allowed is not None and switch_key not in allowed:
+                continue
+            built.append(
+                {
+                    "command": command_template.format(p=safe_prefix),
+                    "description": description,
+                }
+            )
+        if built:
+            sections.append({"title": title, "items": built})
+    return sections
 
-【金额换算】
-/fx 10000 日汇          日元兑人民币：同时给出结汇可得与购汇需要
-/fx 500 人民币 日汇      人民币购汇：按现汇卖出价计算可购得的外币
-/fx 100 美元 日元        外币交叉换算：先按美元现汇买入价折人民币，再按日元现汇卖出价折日元
-/fx 500 cny to jpy      支持 to / -> 连接，例如 /fx 100 usd -> jpy
 
-【常用简称】
-日汇=日元  美汇=美元  欧汇=欧元  港汇=港币  英汇=英镑  澳汇=澳大利亚元
-加汇=加拿大元  新汇/坡汇=新加坡元  纽汇=新西兰元  泰汇=泰国铢  韩汇=韩国元
-瑞汇=瑞士法郎  台汇=新台币  马汇=林吉特  越汇=越南盾  印汇=印度卢比
-俄汇=卢布  菲汇=菲律宾比索
-也可以直接使用中文名（日元、美元、欧元等）或 ISO 代码（JPY、USD、EUR 等）。
+def build_help_text(sections: list[dict[str, Any]]) -> str:
+    lines = [HELP_TITLE, ""]
+    for section in sections:
+        lines.append(f"【{section['title']}】")
+        for item in section["items"]:
+            command = str(item.get("command", ""))
+            description = str(item.get("description", ""))
+            lines.append(f"{command:<20}{description}")
+        lines.append("")
+    lines.append(
+        "· 牌价单位为 100 外币兑人民币，数据来自中国银行官网，仅供参考，实际以银行成交为准。"
+    )
+    if any(section.get("title") == "历史牌价与走势" for section in sections):
+        lines.append(
+            "· 历史牌价与走势分析数据来自中国银行历史牌价（新浪财经归档），仅供参考。"
+        )
+    return "\n".join(lines).rstrip()
 
-【说明】
-· 牌价单位为 100 外币兑人民币，数据来自中国银行官网，仅供参考，实际以银行成交为准。
-· 发送 /fx list 可查看当前配置下支持的全部币种。
-· 历史牌价与走势分析数据来自中国银行历史牌价（新浪财经归档），仅供参考。"""
+
+HELP_TEXT = build_help_text(make_help_sections("/"))
 
 
 def normalize_args_text(text: str) -> str:
@@ -168,14 +247,18 @@ def normalize_args_text(text: str) -> str:
 
 def parse_amount_token(token: str) -> Decimal | None:
     cleaned = str(token or "").strip().replace(",", "")
-    if not AMOUNT_RE.match(cleaned):
+    match = AMOUNT_RE.match(cleaned)
+    if not match:
         return None
     try:
-        value = Decimal(cleaned)
+        value = Decimal(match.group(1))
     except InvalidOperation:
         return None
     if not value.is_finite():
         return None
+    unit = match.group(2)
+    if unit:
+        value *= AMOUNT_UNIT_MULTIPLIERS[unit]
     return value
 
 
@@ -357,6 +440,41 @@ class Main(star.Star):
             )
         ).strip()
         return value if value in HISTORY_OUTPUT_MODES else DEFAULT_HISTORY_OUTPUT_MODE
+
+    def _convert_output_mode(self) -> str:
+        value = str(
+            self._config_value(
+                "data_and_display",
+                "convert_output_mode",
+                "convert_output_mode",
+                DEFAULT_CONVERT_OUTPUT_MODE,
+            )
+        ).strip()
+        return value if value in CONVERT_OUTPUT_MODES else DEFAULT_CONVERT_OUTPUT_MODE
+
+    def _help_output_mode(self) -> str:
+        value = str(
+            self._config_value(
+                "data_and_display",
+                "help_output_mode",
+                "help_output_mode",
+                DEFAULT_HELP_OUTPUT_MODE,
+            )
+        ).strip()
+        return value if value in HELP_OUTPUT_MODES else DEFAULT_HELP_OUTPUT_MODE
+
+    def _card_theme(self) -> str:
+        value = str(
+            self._config_value(
+                "data_and_display",
+                "card_theme",
+                "card_theme",
+                DEFAULT_CARD_THEME,
+            )
+        ).strip()
+        if value in {CARD_THEME_LIGHT, "light", "浅色"}:
+            return "light"
+        return "dark"
 
     def _history_max_text_rows(self) -> int:
         raw = self._config_value(
@@ -587,73 +705,101 @@ class Main(star.Star):
         lines.append(footer)
         return "\n".join(lines)
 
-    def _normal_user_help_text(self) -> str:
-        overview = self._allow_switch("overview")
-        single = self._allow_switch("single")
-        multi = self._allow_switch("multi")
-        convert = self._allow_switch("convert")
-        list_cmd = self._allow_switch("list")
-        history = self._allow_switch("history")
-        if not any((overview, single, multi, convert, list_cmd, history)):
-            return (
-                "中国银行外汇牌价查询 · 使用说明\n\n"
-                "当前暂无可用的查询指令：指令开关均已被关闭，仅插件管理员可用。\n"
-                "如需使用，请联系插件管理员调整「插件配置 → 指令开关」中的开关。"
-            )
-        lines = ["中国银行外汇牌价查询 · 使用说明（普通用户）", ""]
-        query_lines: list[str] = []
-        if overview:
-            query_lines.append("/fx                查看常用币种速览")
-        if single:
-            query_lines.append("/fx 日汇            查看单个币种牌价")
-        if multi:
-            query_lines.append("/fx 日汇 美汇       同时查看多个币种")
-        if history:
-            query_lines.append("/fx 日汇 1w         查看近 1 周历史牌价与走势")
-            query_lines.append("/fx 日汇 2026-12-01 查看指定日期历史牌价")
-        if list_cmd:
-            query_lines.append("/fx list           查看当前可查询的币种")
-        if query_lines:
-            lines.extend(["【查询牌价】", *query_lines, ""])
-        if convert:
-            lines.extend(
-                [
-                    "【金额换算】",
-                    "/fx 10000 日汇          日元兑人民币：同时给出结汇可得与购汇需要",
-                    "/fx 500 人民币 日汇      人民币购汇：按现汇卖出价计算可购得的外币",
-                    "/fx 100 美元 日元        外币交叉换算：先按美元现汇买入价折人民币，再按日元现汇卖出价折日元",
-                    "/fx 500 cny to jpy      支持 to / -> 连接，例如 /fx 100 usd -> jpy",
-                    "",
-                ]
-            )
-        if single or multi or convert or history:
-            lines.extend(
-                [
-                    "【常用简称】",
-                    "日汇=日元  美汇=美元  欧汇=欧元  港汇=港币  英汇=英镑  澳汇=澳大利亚元",
-                    "加汇=加拿大元  新汇/坡汇=新加坡元  纽汇=新西兰元  泰汇=泰国铢  韩汇=韩国元",
-                    "瑞汇=瑞士法郎  台汇=新台币  马汇=林吉特  越汇=越南盾  印汇=印度卢比",
-                    "俄汇=卢布  菲汇=菲律宾比索",
-                    "也可以直接使用中文名（日元、美元、欧元等）或 ISO 代码（JPY、USD、EUR 等）。",
-                    "",
-                ]
-            )
-        lines.append("【说明】")
-        lines.append(
-            "· 牌价单位为 100 外币兑人民币，数据来自中国银行官网，仅供参考，实际以银行成交为准。"
-        )
-        if list_cmd:
-            lines.append("· 发送 /fx list 可查看当前配置下支持的全部币种。")
-        if history:
-            lines.append("· 历史牌价与走势分析数据来自中国银行历史牌价（新浪财经归档），仅供参考。")
-        return "\n".join(lines)
+    def _wake_prefix(self, event: AstrMessageEvent | None) -> str:
+        try:
+            context = getattr(self, "context", None)
+            get_config = getattr(context, "get_config", None)
+            if callable(get_config):
+                umo = (
+                    getattr(event, "unified_msg_origin", None)
+                    if event is not None
+                    else None
+                )
+                config = get_config(umo=umo) if umo else get_config()
+                if config is not None:
+                    if hasattr(config, "get"):
+                        prefixes = config.get("wake_prefix")
+                    else:
+                        prefixes = getattr(config, "wake_prefix", None)
+                    if isinstance(prefixes, str):
+                        if prefixes.strip():
+                            return prefixes.strip()
+                    elif isinstance(prefixes, (list, tuple)):
+                        for item in prefixes:
+                            if isinstance(item, str) and item.strip():
+                                return item.strip()
+        except Exception:
+            logger.debug("读取会话唤醒前缀失败，回退默认前缀。")
+        return "/"
 
-    def _help_text_for(self, event: AstrMessageEvent | None) -> str:
+    def _help_allowed_switches(
+        self, event: AstrMessageEvent | None
+    ) -> set[str] | None:
         if self._is_plugin_admin(event):
-            return HELP_TEXT
-        return self._normal_user_help_text()
+            return None
+        return {
+            key
+            for key in (
+                "overview",
+                "single",
+                "multi",
+                "convert",
+                "list",
+                "history",
+            )
+            if self._allow_switch(key)
+        }
 
-    def _render_or_text(
+    def _help_sections(self, event: AstrMessageEvent | None) -> list[dict[str, Any]]:
+        return make_help_sections(
+            self._wake_prefix(event), self._help_allowed_switches(event)
+        )
+
+    def _normal_user_help_text(
+        self, event: AstrMessageEvent | None = None
+    ) -> str:
+        sections = self._help_sections(event)
+        if not sections:
+            return HELP_EMPTY_TEXT
+        return build_help_text(sections)
+
+    def _help_text_for(self, event: AstrMessageEvent | None = None) -> str:
+        sections = self._help_sections(event)
+        if not sections:
+            return HELP_EMPTY_TEXT
+        return build_help_text(sections)
+
+    async def _reply_help(
+        self, event: AstrMessageEvent, *, force_text: bool = False
+    ) -> str | FxReply:
+        sections = self._help_sections(event)
+        if not sections:
+            return HELP_EMPTY_TEXT
+        text = build_help_text(sections)
+        mode = "仅文字" if force_text else self._help_output_mode()
+        if mode == "仅文字":
+            return text
+        prefix = self._wake_prefix(event)
+        if self._is_plugin_admin(event):
+            subtitle = f"命令前缀：{prefix}　·　插件管理员完整用法"
+        else:
+            subtitle = f"命令前缀：{prefix}　·　仅展示当前已开启的指令"
+        footer = (
+            "牌价数据仅供参考，实际成交以中国银行各渠道为准；历史牌价来自新浪财经归档"
+        )
+
+        def render() -> Path:
+            return self._renderer.render_help_card(
+                sections,
+                title=HELP_TITLE,
+                subtitle=subtitle,
+                footer=footer,
+                theme=self._card_theme(),
+            )
+
+        return await self._render_or_text(text, render, mode)
+
+    async def _render_or_text(
         self,
         text: str,
         render: Callable[[], Path],
@@ -662,13 +808,38 @@ class Main(star.Star):
         if mode == "仅文字":
             return text
         try:
-            path = render()
+            path = await asyncio.to_thread(render)
         except Exception as exc:
             logger.warning(f"生成本地牌价图片失败，已自动降级为纯文字：{exc}")
             return text
         if mode == "文字 + 图片":
             return FxReply(text=text, image_path=path, with_text=True)
         return FxReply(text=text, image_path=path, with_text=False)
+
+    async def _deliver_llm_reply(
+        self, event: AstrMessageEvent, reply: str | FxReply
+    ) -> str:
+        if isinstance(reply, str):
+            return reply
+        if reply.image_path is None:
+            return reply.text
+        send = getattr(event, "send", None)
+        if not callable(send):
+            logger.warning(
+                "当前事件不支持 send，无法直接发送外汇牌价图片，已降级为纯文字返回。"
+            )
+            return reply.text
+        try:
+            await send(MessageChain().file_image(str(reply.image_path)))
+        except Exception as exc:
+            logger.warning(
+                f"向当前会话发送外汇牌价图片失败，已降级为纯文字返回：{exc}"
+            )
+            return reply.text
+        return (
+            f"{reply.text}\n\n注：对应的外汇牌价图片已直接发送到当前会话，"
+            "无需重复发图，也无需逐行重抄表格，结合关键信息自然简短回应即可。"
+        )
 
     async def _reply_default_overview(
         self, *, output_mode: str = "仅文字"
@@ -702,9 +873,10 @@ class Main(star.Star):
                     if snapshot.from_stale_cache
                     else ""
                 ),
+                theme=self._card_theme(),
             )
 
-        return self._render_or_text(text, render, output_mode)
+        return await self._render_or_text(text, render, output_mode)
 
     async def _reply_query_tokens(
         self,
@@ -781,9 +953,10 @@ class Main(star.Star):
                     fallback_to_cash_when_no_spot=self._fallback_to_cash(),
                     from_stale_cache=snapshot.from_stale_cache,
                     stale_notice=stale_notice,
+                    theme=self._card_theme(),
                 )
 
-            return self._render_or_text(text, render_single, output_mode)
+            return await self._render_or_text(text, render_single, output_mode)
 
         def render_overview() -> Path:
             return self._renderer.render_spot_overview_card(
@@ -794,9 +967,10 @@ class Main(star.Star):
                 fallback_to_cash_when_no_spot=self._fallback_to_cash(),
                 from_stale_cache=snapshot.from_stale_cache,
                 stale_notice=stale_notice,
+                theme=self._card_theme(),
             )
 
-        return self._render_or_text(text, render_overview, output_mode)
+        return await self._render_or_text(text, render_overview, output_mode)
 
     async def _reply_conversion(
         self,
@@ -805,7 +979,8 @@ class Main(star.Star):
         target_token: str | None,
         *,
         event: AstrMessageEvent | None = None,
-    ) -> str:
+        output_mode: str = "仅文字",
+    ) -> str | FxReply:
         snapshot = await self._fetch_snapshot_or_message()
         if isinstance(snapshot, str):
             return snapshot
@@ -839,7 +1014,28 @@ class Main(star.Star):
             )
         except BocFxError as exc:
             return str(exc)
-        return self._append_stale_notice(text, snapshot)
+        text = self._append_stale_notice(text, snapshot)
+        if output_mode == "仅文字" or source_code == target_code:
+            return text
+        stale_notice = (
+            format_stale_notice(snapshot.rates)
+            if snapshot.from_stale_cache
+            else ""
+        )
+
+        def render() -> Path:
+            return self._renderer.render_conversion_card(
+                amount,
+                source_code,
+                target_code,
+                rates,
+                fallback_to_cash_when_no_spot=self._fallback_to_cash(),
+                from_stale_cache=snapshot.from_stale_cache,
+                stale_notice=stale_notice,
+                theme=self._card_theme(),
+            )
+
+        return await self._render_or_text(text, render, output_mode)
 
     # ------------------------------------------------------------------
     # /fx 指令
@@ -896,7 +1092,7 @@ class Main(star.Star):
         code: str,
         query: HistoryTimeQuery,
         *,
-        for_command: bool,
+        output_mode: str | None = None,
     ) -> str | FxReply:
         result = await self._fetch_history_or_message(code, query)
         if isinstance(result, str):
@@ -910,9 +1106,7 @@ class Main(star.Star):
             result.period_label,
             max_rows=max_rows,
         )
-        if not for_command:
-            return text
-        mode = self._history_output_mode()
+        mode = output_mode if output_mode is not None else self._history_output_mode()
         if mode == "仅文字":
             return text
         if mode == "自动（超行数出图）" and len(result.records) <= max_rows:
@@ -921,16 +1115,50 @@ class Main(star.Star):
 
         def render() -> Path:
             return self._renderer.render_history_chart(
-                result.records, currency_label(code), result.period_label
+                result.records,
+                currency_label(code),
+                result.period_label,
+                theme=self._card_theme(),
             )
 
-        return self._render_or_text(text, render, image_mode)
+        return await self._render_or_text(text, render, image_mode)
+
+    def _week_token_is_amount(self, tokens: list[str], token: str) -> bool:
+        match = WEEK_AMOUNT_RE.match(str(token or ""))
+        if match is None:
+            return False
+        weeks = int(match.group(1))
+        if weeks <= 0:
+            return False
+        max_weeks = max(1, self._history_max_days() // 7)
+        if weeks > max_weeks:
+            return True
+        others = [item for item in tokens if item != token]
+        if any(resolve_currency_code(item) == CNY_CODE for item in others):
+            return True
+        currency_tokens = [
+            item for item in others if resolve_currency_code(item) is not None
+        ]
+        return len(currency_tokens) >= 2
 
     async def _try_history_command(
-        self, event: AstrMessageEvent, tokens: list[str]
+        self,
+        event: AstrMessageEvent,
+        tokens: list[str],
+        *,
+        force_text: bool = False,
     ) -> str | FxReply | None:
+        amount_week_tokens = {
+            token
+            for token in tokens
+            if self._week_token_is_amount(tokens, token)
+        }
+        time_tokens = [
+            token
+            for token in tokens
+            if is_history_time_token(token) and token not in amount_week_tokens
+        ]
         has_marker = any(token.lower() in HISTORY_MARKERS for token in tokens)
-        time_tokens = [token for token in tokens if is_history_time_token(token)]
         if not has_marker and not time_tokens:
             return None
         denied = self._fx_switch_denial(event, "history")
@@ -948,7 +1176,8 @@ class Main(star.Star):
             token
             for token in tokens
             if token.lower() not in HISTORY_MARKERS
-            and not is_history_time_token(token)
+            and token not in time_tokens
+            and token not in amount_week_tokens
         ]
         if not remaining:
             return "请指定要查询历史的币种，例如：/fx 日汇 1w。"
@@ -966,7 +1195,12 @@ class Main(star.Star):
             )
         except HistoryError as exc:
             return str(exc)
-        return await self._reply_history(event, code, query, for_command=True)
+        return await self._reply_history(
+            event,
+            code,
+            query,
+            output_mode="仅文字" if force_text else None,
+        )
 
     async def _handle_fx_command(self, event: AstrMessageEvent) -> str | FxReply:
         gate = self._command_gate(event)
@@ -974,12 +1208,16 @@ class Main(star.Star):
             return gate
         args_text = self._extract_command_args(event.get_message_str())
         raw_tokens = self._split_tokens(args_text) if args_text else []
+        force_text = False
+        if raw_tokens and raw_tokens[-1].lower() in TEXT_FORCE_MARKERS:
+            raw_tokens = raw_tokens[:-1]
+            force_text = True
         if not raw_tokens:
             denied = self._fx_switch_denial(event, "overview")
             if denied is not None:
                 return denied
             return await self._reply_default_overview(
-                output_mode=self._spot_output_mode()
+                output_mode="仅文字" if force_text else self._spot_output_mode()
             )
 
         first = raw_tokens[0].lower()
@@ -987,7 +1225,7 @@ class Main(star.Star):
             denied = self._fx_switch_denial(event, "help")
             if denied is not None:
                 return denied
-            return self._help_text_for(event)
+            return await self._reply_help(event, force_text=force_text)
         if first in LIST_COMMANDS:
             denied = self._fx_switch_denial(event, "list")
             if denied is not None:
@@ -1005,10 +1243,14 @@ class Main(star.Star):
                 + "例如：/fx 日汇、/fx 10000 日汇、/fx 500 人民币 日汇。"
             )
 
-        history_reply = await self._try_history_command(event, tokens)
+        history_reply = await self._try_history_command(
+            event, tokens, force_text=force_text
+        )
         if history_reply is not None:
             return history_reply
 
+        convert_mode = "仅文字" if force_text else self._convert_output_mode()
+        spot_mode = "仅文字" if force_text else self._spot_output_mode()
         numeric: list[tuple[int, Decimal]] = []
         for index, token in enumerate(tokens):
             value = parse_amount_token(token)
@@ -1049,10 +1291,18 @@ class Main(star.Star):
                         "例如：/fx 500 人民币 日汇。"
                     )
                 return await self._reply_conversion(
-                    amount, rest[0], None, event=event
+                    amount,
+                    rest[0],
+                    None,
+                    event=event,
+                    output_mode=convert_mode,
                 )
             return await self._reply_conversion(
-                amount, rest[0], rest[1], event=event
+                amount,
+                rest[0],
+                rest[1],
+                event=event,
+                output_mode=convert_mode,
             )
 
         denied = self._fx_switch_denial(
@@ -1064,7 +1314,7 @@ class Main(star.Star):
             tokens,
             title="中国银行外汇牌价 · 多币种速览",
             event=event,
-            output_mode=self._spot_output_mode(),
+            output_mode=spot_mode,
         )
 
     def _build_event_result(self, event: AstrMessageEvent, reply: FxReply):
@@ -1172,7 +1422,7 @@ class Main(star.Star):
         amount_value: Decimal,
         period_text: str,
         date_text: str,
-    ) -> str:
+    ) -> str | FxReply:
         if amount_value > 0:
             return "历史牌价查询不支持金额换算，请仅指定币种与 period 或 date。"
         if period_text and date_text:
@@ -1195,12 +1445,7 @@ class Main(star.Star):
             )
         except HistoryError as exc:
             return str(exc)
-        result = await self._fetch_history_or_message(code, query)
-        if isinstance(result, str):
-            return result
-        return format_history_result(
-            result, max_rows=self._history_max_text_rows()
-        )
+        return await self._reply_history(event, code, query)
 
     @filter.llm_tool(name="query_boc_fx")
     async def query_boc_fx(
@@ -1242,7 +1487,7 @@ class Main(star.Star):
         period_text = str(period or "").strip()
         date_text = str(date or "").strip()
         if period_text or date_text:
-            return await self._llm_history_reply(
+            history_reply = await self._llm_history_reply(
                 event,
                 tokens,
                 from_token,
@@ -1250,6 +1495,7 @@ class Main(star.Star):
                 period_text,
                 date_text,
             )
+            return await self._deliver_llm_reply(event, history_reply)
 
         if amount_value == 0:
             numeric: list[tuple[int, Decimal]] = []
@@ -1274,10 +1520,22 @@ class Main(star.Star):
             if isinstance(plan, str):
                 return plan
             source_token, target_token = plan
-            return await self._reply_conversion(amount_value, source_token, target_token)
+            reply = await self._reply_conversion(
+                amount_value,
+                source_token,
+                target_token,
+                output_mode=self._convert_output_mode(),
+            )
+            return await self._deliver_llm_reply(event, reply)
 
         if tokens:
-            return await self._reply_query_tokens(
-                tokens, title="中国银行外汇牌价 · 多币种速览"
+            reply = await self._reply_query_tokens(
+                tokens,
+                title="中国银行外汇牌价 · 多币种速览",
+                output_mode=self._spot_output_mode(),
             )
-        return await self._reply_default_overview()
+            return await self._deliver_llm_reply(event, reply)
+        reply = await self._reply_default_overview(
+            output_mode=self._spot_output_mode()
+        )
+        return await self._deliver_llm_reply(event, reply)

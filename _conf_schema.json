@@ -132,7 +132,7 @@
           "文字 + 图片"
         ],
         "default": "仅图片",
-        "hint": "作用于 /fx、/fx 日汇、/fx 日汇 美汇；默认本地生成竖版金融牌价卡，缺中文字体时自动降级为纯文字。"
+        "hint": "作用于 /fx、/fx 日汇、/fx 日汇 美汇以及 query_boc_fx 对话工具；默认本地生成竖版金融牌价卡，缺中文字体时自动降级为纯文字。"
       },
       "history_output_mode": {
         "description": "历史牌价输出形式",
@@ -144,13 +144,45 @@
           "文字 + 图片"
         ],
         "default": "仅图片",
-        "hint": "作用于 /fx 日汇 1w / 1m / 1y 等区间查询；单日查询固定输出简洁文字，跨日区间默认生成本地双折线走势图。"
+        "hint": "作用于 /fx 日汇 1w / 1m / 1y 等区间查询与 query_boc_fx 对话工具；单日查询固定输出简洁文字，跨日区间默认生成本地双折线走势图。"
       },
       "history_max_text_rows": {
         "description": "历史纯文字最大行数",
         "type": "int",
         "default": 30,
         "hint": "「仅文字」模式下超过该行数时自动按周/按月粒度对齐；「自动（超行数出图）」模式下不超过该行数发文字列表、超过自动发折线图。"
+      },
+      "card_theme": {
+        "description": "卡片主题配色",
+        "type": "string",
+        "options": [
+          "深色金融",
+          "浅色简约"
+        ],
+        "default": "深色金融",
+        "hint": "控制本地生成的所有牌价卡、换算卡、帮助卡与走势图的配色主题。"
+      },
+      "convert_output_mode": {
+        "description": "金额换算输出形式",
+        "type": "string",
+        "options": [
+          "仅图片",
+          "仅文字",
+          "文字 + 图片"
+        ],
+        "default": "仅图片",
+        "hint": "作用于 /fx 金额换算与 query_boc_fx 换算；单次在指令末尾加「文字」可临时输出纯文本。"
+      },
+      "help_output_mode": {
+        "description": "帮助说明输出形式",
+        "type": "string",
+        "options": [
+          "仅图片",
+          "仅文字",
+          "文字 + 图片"
+        ],
+        "default": "仅图片",
+        "hint": "作用于 /fx help；发送 /fx help 文字可临时查看纯文字版。"
       }
     }
   },

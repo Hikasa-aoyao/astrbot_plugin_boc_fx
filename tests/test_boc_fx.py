@@ -26,6 +26,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 from astrbot.core.message import components as Comp
+from astrbot.core.message.message_event_result import MessageChain
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,15 +53,22 @@ from boc_client import (  # noqa: E402
     resolve_currency_code,
 )
 from chart_renderer import (  # noqa: E402
+    DARK_THEME,
+    LIGHT_THEME,
     ChartRenderError,
     ChartRenderer,
     ExtremeAnchor,
+    build_conversion_image,
+    build_help_image,
     build_history_chart_image,
     build_spot_overview_image,
     build_spot_single_image,
     compute_nice_axis,
+    get_theme,
     nice_step,
     plan_extreme_labels,
+    render_conversion_card,
+    render_help_card,
 )
 from history_client import (  # noqa: E402
     HISTORY_FOOTER_TEXT,
@@ -449,11 +457,25 @@ class FakeEvent:
         message: str = "",
         sender_id: str = "user-a",
         admin: bool = False,
+        *,
+        send_enabled: bool = True,
+        send_error: Exception | None = None,
+        unified_msg_origin: str = "test:session",
     ) -> None:
         self.message_str = message
         self.sender_id = sender_id
         self.admin = admin
+        self.unified_msg_origin = unified_msg_origin
         self.results: list[FakeResult] = []
+        self.sent: list[Any] = []
+        self.send_error = send_error
+        if not send_enabled:
+            self.send = None  # type: ignore[assignment]
+
+    async def send(self, message: Any) -> None:
+        if self.send_error is not None:
+            raise self.send_error
+        self.sent.append(message)
 
     def is_admin(self) -> bool:
         return self.admin
@@ -487,6 +509,16 @@ class FakeFuncTool:
 
     def remove_tool(self, name: str) -> None:
         self.removed.append(name)
+
+
+class FakeContext:
+    def __init__(self, wake_prefix: Any = None) -> None:
+        self.config: dict[str, Any] = {
+            "wake_prefix": ["/"] if wake_prefix is None else wake_prefix
+        }
+
+    def get_config(self, umo: str | None = None) -> dict[str, Any]:
+        return self.config
 
 
 class FakeProviderRequest:
@@ -1169,6 +1201,7 @@ class PluginTestBase(unittest.IsolatedAsyncioTestCase):
         history_clock: FakeClock | None = None,
         history_cache_path: Path | None = None,
         clock: FakeClock | None = None,
+        context: Any = None,
     ):
         merged: dict[str, Any] = dict(config or {})
         if text_mode:
@@ -1176,12 +1209,14 @@ class PluginTestBase(unittest.IsolatedAsyncioTestCase):
             data_group = dict(raw_group) if isinstance(raw_group, dict) else {}
             data_group.setdefault("spot_output_mode", "仅文字")
             data_group.setdefault("history_output_mode", "仅文字")
+            data_group.setdefault("convert_output_mode", "仅文字")
+            data_group.setdefault("help_output_mode", "仅文字")
             merged["data_and_display"] = data_group
         data_path = data_dir or (TEST_DATA_ROOT / uuid.uuid4().hex)
         source = FakeSource()
         fake_clock = clock or FakeClock()
         plugin = plugin_main.Main(
-            context=None,
+            context=context,
             config=merged,
             data_dir=data_path,
         )
@@ -1364,11 +1399,14 @@ class PluginCommandTest(PluginTestBase):
                 reply = await self.run_command(plugin, text, admin=True)
                 self.assertEqual(reply, plugin_main.HELP_TEXT)
                 self.assertIn("/fx 10000 日汇", reply)
-                self.assertIn("日汇=日元", reply)
-                self.assertIn("美汇=美元", reply)
                 self.assertIn("/fx 500 人民币 日汇", reply)
+                self.assertIn("/fx 日汇 1w", reply)
+                self.assertIn("/fx 日汇 2026-12-01", reply)
                 self.assertIn("历史牌价与走势分析", reply)
                 self.assertNotIn("折合单价", reply)
+                self.assertNotIn("常用简称", reply)
+                self.assertNotIn("日汇=日元", reply)
+                self.assertNotIn("X汇", reply)
         self.assertEqual(source.calls, 0)
 
     async def test_currency_scope_restriction(self) -> None:
@@ -1911,10 +1949,9 @@ class PluginFineGrainedSwitchTest(PluginTestBase):
         plugin, source, _ = self.build_plugin(single_only)
         reply = await self.run_command(plugin, "fx help")
         self.assertNotEqual(reply, plugin_main.HELP_TEXT)
-        self.assertIn("使用说明（普通用户）", reply)
+        self.assertIn("中国银行外汇牌价查询 · 使用说明", reply)
         self.assertIn("/fx 日汇", reply)
         self.assertIn("查看单个币种牌价", reply)
-        self.assertIn("日汇=日元", reply)
         self.assertIn("历史牌价与走势分析", reply)
         self.assertNotIn("常用币种速览", reply)
         self.assertNotIn("多币种", reply)
@@ -1922,6 +1959,8 @@ class PluginFineGrainedSwitchTest(PluginTestBase):
         self.assertNotIn("/fx list", reply)
         self.assertNotIn("/fx 10000 日汇", reply)
         self.assertNotIn("/fx 500 人民币 日汇", reply)
+        self.assertNotIn("常用简称", reply)
+        self.assertNotIn("日汇=日元", reply)
         self.assertEqual(source.calls, 0)
 
         for text in ("/fx help", "fx 帮助", "fx -h", "fx --help", "fx ?", "fx ？"):
@@ -1951,10 +1990,11 @@ class PluginFineGrainedSwitchTest(PluginTestBase):
             "/fx 10000 日汇",
             "/fx 500 人民币 日汇",
             "/fx list",
-            "日汇=日元",
             "历史牌价与走势分析",
         ):
             self.assertIn(needle, all_on_reply)
+        self.assertNotIn("常用简称", all_on_reply)
+        self.assertNotIn("日汇=日元", all_on_reply)
 
         combinations = [
             (
@@ -1967,7 +2007,7 @@ class PluginFineGrainedSwitchTest(PluginTestBase):
                     history=False,
                 ),
                 ["常用币种速览"],
-                ["查看单个币种牌价", "多币种", "金额换算", "/fx list", "日汇=日元"],
+                ["查看单个币种牌价", "多币种", "金额换算", "/fx list", "常用简称"],
             ),
             (
                 "multi",
@@ -1978,8 +2018,8 @@ class PluginFineGrainedSwitchTest(PluginTestBase):
                     list=False,
                     history=False,
                 ),
-                ["/fx 日汇 美汇", "查看多个币种", "日汇=日元"],
-                ["常用币种速览", "查看单个币种牌价", "金额换算", "/fx list"],
+                ["/fx 日汇 美汇", "查看多个币种"],
+                ["常用币种速览", "查看单个币种牌价", "金额换算", "/fx list", "常用简称"],
             ),
             (
                 "convert",
@@ -1990,8 +2030,8 @@ class PluginFineGrainedSwitchTest(PluginTestBase):
                     list=False,
                     history=False,
                 ),
-                ["金额换算", "/fx 10000 日汇", "/fx 500 人民币 日汇", "日汇=日元"],
-                ["常用币种速览", "多币种", "查看单个币种牌价", "/fx list"],
+                ["金额换算", "/fx 10000 日汇", "/fx 500 人民币 日汇"],
+                ["常用币种速览", "多币种", "查看单个币种牌价", "/fx list", "常用简称"],
             ),
             (
                 "list",
@@ -2008,7 +2048,7 @@ class PluginFineGrainedSwitchTest(PluginTestBase):
                     "查看单个币种牌价",
                     "多币种",
                     "金额换算",
-                    "日汇=日元",
+                    "常用简称",
                 ],
             ),
         ]
@@ -2045,6 +2085,7 @@ class PluginFineGrainedSwitchTest(PluginTestBase):
             "金额换算",
             "常用简称",
             "多币种",
+            "日汇=日元",
         ):
             self.assertNotIn(needle, reply)
         self.assertEqual(source.calls, 0)
@@ -2429,7 +2470,7 @@ class AstrBotConfigSchemaTest(unittest.TestCase):
         )
         self.assertEqual(
             sum(len(node["items"]) for node in schema.values()),
-            21,
+            24,
         )
         tmp_dir = Path(tempfile.gettempdir()) / (
             "boc_fx_config_test_" + uuid.uuid4().hex
@@ -2474,6 +2515,9 @@ class AstrBotConfigSchemaTest(unittest.TestCase):
                     "spot_output_mode": "仅图片",
                     "history_output_mode": "仅图片",
                     "history_max_text_rows": 30,
+                    "card_theme": "深色金融",
+                    "convert_output_mode": "仅图片",
+                    "help_output_mode": "仅图片",
                 },
             )
             self.assertEqual(
@@ -2493,6 +2537,9 @@ class AstrBotConfigSchemaTest(unittest.TestCase):
             config["data_and_display"]["spot_output_mode"] = "仅文字"
             config["data_and_display"]["history_output_mode"] = "仅文字"
             config["data_and_display"]["history_max_text_rows"] = 12
+            config["data_and_display"]["card_theme"] = "浅色简约"
+            config["data_and_display"]["convert_output_mode"] = "文字 + 图片"
+            config["data_and_display"]["help_output_mode"] = "仅文字"
             config["network_and_cache"]["cache_ttl_seconds"] = 0
             config["network_and_cache"]["history_max_days"] = 365
             config["network_and_cache"]["enable_history_cache"] = False
@@ -2518,6 +2565,15 @@ class AstrBotConfigSchemaTest(unittest.TestCase):
             )
             self.assertEqual(
                 reloaded["data_and_display"]["history_max_text_rows"], 12
+            )
+            self.assertEqual(
+                reloaded["data_and_display"]["card_theme"], "浅色简约"
+            )
+            self.assertEqual(
+                reloaded["data_and_display"]["convert_output_mode"], "文字 + 图片"
+            )
+            self.assertEqual(
+                reloaded["data_and_display"]["help_output_mode"], "仅文字"
             )
             self.assertEqual(
                 reloaded["network_and_cache"]["cache_ttl_seconds"], 0
@@ -3135,9 +3191,12 @@ class PluginV060Test(PluginTestBase):
         self.assertEqual(single.kind, "image")
         with Image.open(single.image_path) as image:
             self.assertEqual(image.size[0], 560)
+        self.assertEqual(plugin._convert_output_mode(), "仅图片")
         conversion = await self.run_command_result(plugin, "/fx 10000 日汇")
-        self.assertEqual(conversion.kind, "plain")
-        self.assertIn("415.03 人民币 (CNY)", conversion.get_plain_text())
+        self.assertEqual(conversion.kind, "image")
+        self.assertTrue(Path(conversion.image_path).is_file())
+        with Image.open(conversion.image_path) as image:
+            self.assertEqual(image.size[0], 560)
         self.assertEqual(source.calls, 1)
 
     async def test_spot_output_modes_and_fallback(self) -> None:
@@ -3306,12 +3365,12 @@ class PluginV060Test(PluginTestBase):
 
         for command, needle in (
             ("/fx 卢布 1w", "暂不支持该币种"),
-            ("/fx 人民币 1w", "暂无中行历史外汇牌价"),
+            ("/fx 人民币 1m", "暂无中行历史外汇牌价"),
             ("/fx 日汇 30m", "最大跨度"),
             ("/fx 日汇 2027-01-01", "未来"),
             ("/fx 历史", "历史查询需要指定时间范围或日期"),
             ("/fx 1w", "请指定要查询历史的币种"),
-            ("/fx 日汇 美汇 1w", "一次只能查询一个币种"),
+            ("/fx 日汇 美汇 1m", "一次只能查询一个币种"),
             ("/fx 日汇 1w 1m", "一次只能指定一个"),
         ):
             with self.subTest(error_command=command):
@@ -3324,7 +3383,10 @@ class PluginV060Test(PluginTestBase):
         config = {
             "basic": {"plugin_admin_ids": [ADMIN_WHITELIST_ID]},
             "command_switches": {"history": False},
-            "data_and_display": {"history_output_mode": "仅文字"},
+            "data_and_display": {
+                "history_output_mode": "仅文字",
+                "help_output_mode": "仅文字",
+            },
         }
         source = FakeHistorySource(rows)
         plugin, _, _ = self.build_plugin(
@@ -3434,6 +3496,693 @@ class PluginV060Test(PluginTestBase):
         self.assertIn("暂不支持该币种", unsupported)
         missing = await plugin.query_boc_fx(event, period="1w")
         self.assertIn("历史查询需要指定一个币种", missing)
+
+
+# ---------------------------------------------------------------------------
+# v0.6.1：LLM 工具同步输出形式并自动发图
+# ---------------------------------------------------------------------------
+
+
+class PluginV061LlmImageTest(PluginTestBase):
+    def assert_sent_image(
+        self, event: FakeEvent, *, width: int, height: int | None = None
+    ) -> Path:
+        self.assertEqual(len(event.sent), 1)
+        message = event.sent[0]
+        self.assertIsInstance(message, MessageChain)
+        self.assertEqual(len(message.chain), 1)
+        component = message.chain[0]
+        self.assertIsInstance(component, Comp.Image)
+        path = Path(component.path)
+        self.assertTrue(path.is_file())
+        with Image.open(path) as image:
+            self.assertEqual(image.format, "PNG")
+            self.assertEqual(image.size[0], width)
+            if height is not None:
+                self.assertEqual(image.size[1], height)
+        return path
+
+    def _image_plugin(self, config: dict[str, Any] | None = None):
+        rows = sample_history_records_jpy()
+        today = date(2026, 12, 18)
+        plugin, _, _ = self.build_plugin(
+            config,
+            text_mode=False,
+            history_fetcher=FakeHistorySource(rows),
+            history_today=today,
+        )
+        return plugin
+
+    async def test_default_image_mode_sends_images_for_llm_queries(self) -> None:
+        plugin = self._image_plugin()
+
+        event = FakeEvent("hi")
+        reply = await plugin.query_boc_fx(event)
+        self.assert_sent_image(event, width=680)
+        self.assertIn("日元 (JPY)：买入 4.1503 ｜ 卖出 4.1823", reply)
+        self.assertIn("美元 (USD)：买入 712.34 ｜ 卖出 715.36", reply)
+        self.assertIn("已直接发送到当前会话", reply)
+
+        event = FakeEvent("hi")
+        reply = await plugin.query_boc_fx(event, currencies="日汇")
+        self.assert_sent_image(event, width=560)
+        self.assertIn("现汇买入价（外币换人民币）：4.1503", reply)
+        self.assertIn("现汇卖出价（人民币买外币）：4.1823", reply)
+        self.assertIn("已直接发送到当前会话", reply)
+
+        event = FakeEvent("hi")
+        reply = await plugin.query_boc_fx(event, currencies="日汇 美汇")
+        self.assert_sent_image(event, width=680)
+        self.assertIn("多币种速览", reply)
+        self.assertIn("4.1503", reply)
+        self.assertIn("712.34", reply)
+        self.assertIn("已直接发送到当前会话", reply)
+
+        event = FakeEvent("hi")
+        reply = await plugin.query_boc_fx(event, currencies="日汇", period="1w")
+        self.assert_sent_image(event, width=1140, height=600)
+        self.assertIn("中国银行历史牌价 · 日元 (JPY) · 近 1 周", reply)
+        self.assertIn("4.1388", reply)
+        self.assertIn("4.1708", reply)
+        self.assertIn("已直接发送到当前会话", reply)
+
+        event = FakeEvent("hi")
+        reply = await plugin.query_boc_fx(event, currencies="日汇", amount=10000)
+        self.assert_sent_image(event, width=560)
+        self.assertIn("415.03 人民币 (CNY)", reply)
+        self.assertIn("已直接发送到当前会话", reply)
+
+    async def test_text_mode_does_not_send_images(self) -> None:
+        rows = sample_history_records_jpy()
+        today = date(2026, 12, 18)
+        plugin, _, _ = self.build_plugin(
+            history_fetcher=FakeHistorySource(rows),
+            history_today=today,
+        )
+        cases = [
+            (),
+            ("日汇",),
+            ("日汇 美汇",),
+            ("日汇", "1w"),
+        ]
+        for label, args in zip(
+            ("overview", "single", "multi", "history"),
+            cases,
+        ):
+            with self.subTest(case=label):
+                event = FakeEvent("hi")
+                if not args:
+                    reply = await plugin.query_boc_fx(event)
+                elif len(args) == 1:
+                    reply = await plugin.query_boc_fx(event, currencies=args[0])
+                else:
+                    reply = await plugin.query_boc_fx(
+                        event, currencies=args[0], period=args[1]
+                    )
+                self.assertEqual(event.sent, [])
+                self.assertNotIn("已直接发送到当前会话", reply)
+                self.assertNotIn("注：对应的外汇牌价图片", reply)
+
+    async def test_history_single_day_never_sends_image(self) -> None:
+        plugin = self._image_plugin()
+        for date_text in ("2026-12-12", "昨天"):
+            with self.subTest(date=date_text):
+                event = FakeEvent("hi")
+                reply = await plugin.query_boc_fx(
+                    event, currencies="日汇", date=date_text
+                )
+                self.assertEqual(event.sent, [])
+                self.assertNotIn("已直接发送到当前会话", reply)
+                self.assertIn("中国银行历史牌价 · 日元 (JPY)", reply)
+                self.assertIn(HISTORY_SOURCE_TEXT, reply)
+        event = FakeEvent("hi")
+        reply = await plugin.query_boc_fx(
+            event, currencies="日汇", date="2026-12-12"
+        )
+        self.assertIn("日期：2026-12-12", reply)
+
+    async def test_auto_history_output_mode_boundary(self) -> None:
+        rows = sample_history_records_jpy()
+        today = date(2026, 12, 18)
+        text_plugin, _, _ = self.build_plugin(
+            {
+                "data_and_display": {
+                    "history_output_mode": "自动（超行数出图）",
+                    "history_max_text_rows": 30,
+                }
+            },
+            text_mode=False,
+            history_fetcher=FakeHistorySource(rows),
+            history_today=today,
+        )
+        event = FakeEvent("hi")
+        reply = await text_plugin.query_boc_fx(
+            event, currencies="日汇", period="1w"
+        )
+        self.assertEqual(event.sent, [])
+        self.assertIn("中国银行历史牌价 · 日元 (JPY) · 近 1 周", reply)
+        self.assertNotIn("已直接发送到当前会话", reply)
+
+        image_plugin, _, _ = self.build_plugin(
+            {
+                "data_and_display": {
+                    "history_output_mode": "自动（超行数出图）",
+                    "history_max_text_rows": 3,
+                }
+            },
+            text_mode=False,
+            history_fetcher=FakeHistorySource(rows),
+            history_today=today,
+        )
+        event = FakeEvent("hi")
+        reply = await image_plugin.query_boc_fx(
+            event, currencies="日汇", period="1w"
+        )
+        self.assert_sent_image(event, width=1140, height=600)
+        self.assertIn("中国银行历史牌价 · 日元 (JPY) · 近 1 周", reply)
+        self.assertIn("已直接发送到当前会话", reply)
+
+    async def test_send_failure_and_render_fallback_plain_text(self) -> None:
+        plugin = self._image_plugin()
+
+        event = FakeEvent("hi", send_error=RuntimeError("send failed"))
+        reply = await plugin.query_boc_fx(event)
+        self.assertEqual(event.sent, [])
+        self.assertIn("中国银行外汇牌价 · 常用币种速览", reply)
+        self.assertIn("4.1503", reply)
+        self.assertNotIn("已直接发送到当前会话", reply)
+
+        event = FakeEvent("hi", send_enabled=False)
+        reply = await plugin.query_boc_fx(event, currencies="日汇")
+        self.assertEqual(event.sent, [])
+        self.assertIn("中国银行外汇牌价 · 日元 (JPY)", reply)
+        self.assertIn("4.1503", reply)
+        self.assertNotIn("已直接发送到当前会话", reply)
+
+        event = FakeEvent("hi")
+        with patch.object(
+            plugin._renderer,
+            "render_spot_single_card",
+            side_effect=ChartRenderError("no font"),
+        ):
+            reply = await plugin.query_boc_fx(event, currencies="日汇")
+        self.assertEqual(event.sent, [])
+        self.assertIn("中国银行外汇牌价 · 日元 (JPY)", reply)
+        self.assertIn("4.1503", reply)
+        self.assertNotIn("已直接发送到当前会话", reply)
+
+        event = FakeEvent("hi")
+        with patch.object(
+            plugin._renderer,
+            "render_history_chart",
+            side_effect=ChartRenderError("render failed"),
+        ):
+            reply = await plugin.query_boc_fx(
+                event, currencies="日汇", period="1w"
+            )
+        self.assertEqual(event.sent, [])
+        self.assertIn("中国银行历史牌价 · 日元 (JPY) · 近 1 周", reply)
+        self.assertNotIn("已直接发送到当前会话", reply)
+
+
+# ---------------------------------------------------------------------------
+# v0.6.9：帮助图片化、尾部文字、换算卡、口语金额、双主题与异步渲染
+# ---------------------------------------------------------------------------
+
+
+class ChartV069Test(unittest.TestCase):
+    def setUp(self) -> None:
+        self.rates = sample_rates()
+        self.renderer = ChartRenderer(
+            charts_dir=TEST_DATA_ROOT / uuid.uuid4().hex / "charts"
+        )
+
+    def _png_size(
+        self, path: Path, expected_width: int, min_height: int = 200
+    ) -> tuple[int, int]:
+        self.assertTrue(path.is_file())
+        self.assertGreater(path.stat().st_size, 1000)
+        with Image.open(path) as image:
+            self.assertEqual(image.format, "PNG")
+            width, height = image.size
+        self.assertEqual(width, expected_width)
+        self.assertGreater(height, min_height)
+        return width, height
+
+    def test_conversion_card_structures_dark_and_light(self) -> None:
+        cases = [
+            ("foreign_to_cny", Decimal("10000"), "JPY", None),
+            ("cny_to_foreign", Decimal("500"), "CNY", "JPY"),
+            ("cross", Decimal("100"), "USD", "JPY"),
+            ("cash_fallback", Decimal("1000"), "TWD", None),
+        ]
+        source_text = (ROOT / "chart_renderer.py").read_text(encoding="utf-8")
+        self.assertNotIn("↔", source_text)
+        source_bytes: dict[str, dict[str, bytes]] = {}
+        for label, amount, source, target in cases:
+            source_bytes[label] = {}
+            for theme in ("dark", "light"):
+                with self.subTest(case=label, theme=theme):
+                    path = self.renderer.render_conversion_card(
+                        amount,
+                        source,
+                        target,
+                        self.rates,
+                        fallback_to_cash_when_no_spot=True,
+                        theme=theme,
+                    )
+                    self._png_size(path, 560, min_height=300)
+                    source_bytes[label][theme] = path.read_bytes()
+                    image = build_conversion_image(
+                        amount,
+                        source,
+                        target,
+                        self.rates,
+                        fallback_to_cash_when_no_spot=True,
+                        theme=theme,
+                    )
+                    self.assertEqual(image.size[0], 560)
+            with self.subTest(case=label, check="theme_diff"):
+                self.assertNotEqual(
+                    source_bytes[label]["dark"], source_bytes[label]["light"]
+                )
+
+    def test_all_five_cards_dark_and_light(self) -> None:
+        self.assertEqual(get_theme("浅色简约").key, "light")
+        self.assertEqual(get_theme("深色金融").key, "dark")
+        self.assertEqual(get_theme("light").key, "light")
+        self.assertEqual(get_theme("dark"), DARK_THEME)
+        self.assertEqual(get_theme("浅色简约"), LIGHT_THEME)
+        records = make_history_records(date(2026, 12, 1), 10)
+        sections = plugin_main.make_help_sections("/")
+        builders = [
+            (
+                "single",
+                560,
+                lambda theme: self.renderer.render_spot_single_card(
+                    self.rates["JPY"], theme=theme
+                ),
+            ),
+            (
+                "overview",
+                680,
+                lambda theme: self.renderer.render_spot_overview_card(
+                    self.rates,
+                    ["JPY", "USD"],
+                    "中国银行外汇牌价 · 多币种速览",
+                    theme=theme,
+                ),
+            ),
+            (
+                "history",
+                1140,
+                lambda theme: self.renderer.render_history_chart(
+                    records, "日元 (JPY)", "近 1 周", theme=theme
+                ),
+            ),
+            (
+                "conversion",
+                560,
+                lambda theme: self.renderer.render_conversion_card(
+                    Decimal("10000"),
+                    "JPY",
+                    None,
+                    self.rates,
+                    theme=theme,
+                ),
+            ),
+            (
+                "help",
+                760,
+                lambda theme: self.renderer.render_help_card(
+                    sections,
+                    title=plugin_main.HELP_TITLE,
+                    subtitle="完整用法",
+                    footer="牌价数据仅供参考",
+                    theme=theme,
+                ),
+            ),
+        ]
+        for label, width, renderer_fn in builders:
+            images: dict[str, bytes] = {}
+            for theme in ("dark", "light"):
+                with self.subTest(card=label, theme=theme):
+                    path = renderer_fn(theme)
+                    self._png_size(path, width)
+                    images[theme] = path.read_bytes()
+            with self.subTest(card=label, check="theme_diff"):
+                self.assertNotEqual(images["dark"], images["light"])
+
+    def test_help_card_adaptive_height_and_no_abbreviation(self) -> None:
+        full_sections = plugin_main.make_help_sections("/")
+        filtered_sections = plugin_main.make_help_sections("/", {"overview"})
+        full = build_help_image(full_sections, subtitle="完整用法")
+        filtered = build_help_image(filtered_sections, subtitle="仅速览")
+        self.assertEqual(full.size[0], 760)
+        self.assertEqual(filtered.size[0], 760)
+        self.assertGreater(full.size[1], filtered.size[1])
+        joined = json.dumps(full_sections, ensure_ascii=False)
+        self.assertNotIn("常用简称", joined)
+        self.assertNotIn("日汇=", joined)
+        self.assertNotIn("X汇", joined)
+        self.assertNotIn("常用简称", plugin_main.HELP_TEXT)
+        self.assertNotIn("日汇=", plugin_main.HELP_TEXT)
+        self.assertNotIn("X汇", plugin_main.HELP_TEXT)
+
+    def test_example_images_exist_and_are_valid_png(self) -> None:
+        expected = {
+            "spot_single.png": 560,
+            "spot_overview.png": 680,
+            "history_1m.png": 1140,
+            "convert_jpy.png": 560,
+            "help_card.png": 760,
+        }
+        for name, width in expected.items():
+            with self.subTest(example=name):
+                path = ROOT / "examples" / name
+                self.assertTrue(path.is_file())
+                self.assertGreater(path.stat().st_size, 2000)
+                with Image.open(path) as image:
+                    self.assertEqual(image.format, "PNG")
+                    self.assertEqual(image.size[0], width)
+
+
+class PluginV069Test(PluginTestBase):
+    def _history_plugin(self, config=None, *, text_mode=True, context=None):
+        rows = sample_history_records_jpy()
+        today = date(2026, 12, 18)
+        return self.build_plugin(
+            config,
+            text_mode=text_mode,
+            history_fetcher=FakeHistorySource(rows),
+            history_today=today,
+            context=context,
+        )
+
+    async def test_help_image_dynamic_sections_and_no_abbreviation(self) -> None:
+        plugin, _, _ = self.build_plugin(text_mode=False)
+        result = await self.run_command_result(plugin, "/fx help")
+        self.assertEqual(result.kind, "image")
+        self.assertTrue(Path(result.image_path).is_file())
+        with Image.open(result.image_path) as image:
+            self.assertEqual(image.size[0], 760)
+
+        sections = plugin._help_sections(FakeEvent("x"))
+        self.assertEqual(
+            [section["title"] for section in sections],
+            ["实时牌价查询", "历史牌价与走势", "现汇金额换算"],
+        )
+        self.assertEqual([len(section["items"]) for section in sections], [4, 3, 3])
+        text = plugin_main.HELP_TEXT
+        for needle in (
+            "实时牌价查询",
+            "历史牌价与走势",
+            "现汇金额换算",
+            "/fx 日汇 1w",
+            "/fx 日汇 2026-12-01",
+            "/fx 日汇 1m 文字",
+            "/fx 10000 日汇",
+            "/fx 500 人民币 日汇",
+            "/fx 100 usd -> jpy",
+            "支持 1万 / 5万 / 2.5k / 1.5w",
+            "尾部加「文字」可临时输出纯文本",
+        ):
+            self.assertIn(needle, text)
+        self.assertNotIn("常用简称", text)
+        self.assertNotIn("日汇=", text)
+        self.assertNotIn("X汇", text)
+
+        filtered_config = {
+            "command_switches": {
+                "overview": False,
+                "multi": False,
+                "list": False,
+                "convert": False,
+            },
+            "data_and_display": {"help_output_mode": "仅文字"},
+        }
+        normal_plugin, _, _ = self.build_plugin(filtered_config, text_mode=False)
+        reply = await self.run_command(normal_plugin, "fx help")
+        self.assertIn("中国银行外汇牌价查询 · 使用说明", reply)
+        self.assertIn("查看单个币种牌价", reply)
+        self.assertIn("/fx 日汇 1w", reply)
+        self.assertIn("/fx 日汇 2026-12-01", reply)
+        self.assertIn("/fx 日汇 1m 文字", reply)
+        for absent in (
+            "常用币种速览",
+            "同时查看多个币种",
+            "/fx list",
+            "现汇金额换算",
+            "/fx 10000 日汇",
+            "/fx 500 人民币 日汇",
+            "常用简称",
+            "日汇=",
+            "X汇",
+        ):
+            self.assertNotIn(absent, reply)
+        filtered_sections = normal_plugin._help_sections(FakeEvent("x"))
+        self.assertEqual(len(filtered_sections), 2)
+        self.assertEqual(filtered_sections[0]["items"][0]["command"], "/fx 日汇")
+
+        for role, sender_id, admin in (
+            ("native", NATIVE_ADMIN_ID, True),
+            ("whitelist", ADMIN_WHITELIST_ID, False),
+        ):
+            with self.subTest(role=role):
+                admin_config = {
+                    **filtered_config,
+                    "basic": {"plugin_admin_ids": [ADMIN_WHITELIST_ID]},
+                }
+                admin_plugin, _, _ = self.build_plugin(
+                    admin_config, text_mode=False
+                )
+                admin_reply = await self.run_command(
+                    admin_plugin,
+                    "fx help",
+                    sender_id=sender_id,
+                    admin=admin,
+                )
+                self.assertEqual(admin_reply, plugin_main.HELP_TEXT)
+                admin_sections = admin_plugin._help_sections(
+                    FakeEvent("x", sender_id=sender_id, admin=admin)
+                )
+                self.assertEqual(len(admin_sections), 3)
+
+    async def test_help_output_modes_and_tail_text(self) -> None:
+        both_plugin, _, _ = self.build_plugin(
+            {"data_and_display": {"help_output_mode": "文字 + 图片"}},
+            text_mode=False,
+        )
+        both_result = await self.run_command_result(both_plugin, "/fx help")
+        self.assertEqual(both_result.kind, "chain")
+        self.assertIsInstance(both_result.chain[0], Comp.Plain)
+        self.assertIsInstance(both_result.chain[1], Comp.Image)
+        self.assertIn("实时牌价查询", both_result.chain[0].text)
+        self.assertTrue(Path(both_result.chain[1].path).is_file())
+
+        text_plugin, _, _ = self.build_plugin(
+            {"data_and_display": {"help_output_mode": "仅文字"}},
+            text_mode=False,
+        )
+        text_result = await self.run_command_result(text_plugin, "/fx help")
+        self.assertEqual(text_result.kind, "plain")
+        self.assertIn("实时牌价查询", text_result.get_plain_text())
+
+        image_plugin, _, _ = self.build_plugin(text_mode=False)
+        fallback_event = FakeEvent("/fx help")
+        with patch.object(
+            image_plugin._renderer,
+            "render_help_card",
+            side_effect=ChartRenderError("no font"),
+        ):
+            fallback_result = await image_plugin.fx(fallback_event)
+        self.assertEqual(fallback_result.kind, "plain")
+        self.assertIn("实时牌价查询", fallback_result.get_plain_text())
+
+    async def test_help_custom_wake_prefix(self) -> None:
+        context = FakeContext(["", "+", "!"])
+        plugin, _, _ = self.build_plugin(text_mode=False, context=context)
+        event = FakeEvent("fx help", unified_msg_origin="test:custom")
+        self.assertEqual(plugin._wake_prefix(event), "+")
+        sections = plugin._help_sections(event)
+        self.assertEqual(len(sections), 3)
+        commands = [
+            item["command"]
+            for section in sections
+            for item in section["items"]
+        ]
+        self.assertEqual(len(commands), 10)
+        for command in commands:
+            self.assertTrue(command.startswith("+fx"), command)
+        self.assertFalse(any(command.startswith("/fx") for command in commands))
+
+        reply = await self.run_command(plugin, "fx help 文字")
+        self.assertIn("+fx", reply)
+        self.assertIn("+fx 日汇 1w", reply)
+        self.assertIn("+fx 100 usd -> jpy", reply)
+        self.assertNotIn("/fx", reply)
+        self.assertNotIn("常用简称", reply)
+        self.assertNotIn("日汇=", reply)
+
+        plugin_str_prefix, _, _ = self.build_plugin(
+            text_mode=True, context=FakeContext("+")
+        )
+        self.assertEqual(
+            plugin_str_prefix._wake_prefix(FakeEvent("x")), "+"
+        )
+        plugin_default, _, _ = self.build_plugin(text_mode=True)
+        self.assertEqual(plugin_default._wake_prefix(FakeEvent("x")), "/")
+
+    async def test_tail_text_marker_forces_plain_text(self) -> None:
+        plugin, _, _ = self._history_plugin(text_mode=False)
+        cases = [
+            ("/fx 文字", "常用币种速览"),
+            ("/fx 日汇 文字", "中国银行外汇牌价 · 日元 (JPY)"),
+            ("/fx 日汇 TEXT", "中国银行外汇牌价 · 日元 (JPY)"),
+            ("/fx 日汇 1w 文字", "中国银行历史牌价 · 日元 (JPY) · 近 1 周"),
+            ("/fx 1万 日汇 文字", "415.03 人民币 (CNY)"),
+            ("/fx help 文字", "中国银行外汇牌价查询 · 使用说明"),
+        ]
+        for command, needle in cases:
+            with self.subTest(command=command):
+                result = await self.run_command_result(plugin, command)
+                self.assertEqual(result.kind, "plain")
+                self.assertIn(needle, result.get_plain_text())
+        help_plain = await self.run_command(plugin, "/fx help 文字")
+        self.assertNotIn("常用简称", help_plain)
+        self.assertNotIn("日汇=", help_plain)
+        self.assertEqual(plugin._spot_output_mode(), "仅图片")
+        self.assertEqual(plugin._history_output_mode(), "仅图片")
+        self.assertEqual(plugin._convert_output_mode(), "仅图片")
+        self.assertEqual(plugin._help_output_mode(), "仅图片")
+
+    async def test_amount_units_and_history_disambiguation(self) -> None:
+        unit_cases = {
+            "1万": Decimal("10000"),
+            "5万": Decimal("50000"),
+            "2.5k": Decimal("2500"),
+            "3千": Decimal("3000"),
+            "1.5w": Decimal("15000"),
+            "1.0w": Decimal("10000"),
+            "0.5w": Decimal("5000"),
+            "2W": Decimal("20000"),
+            "100": Decimal("100"),
+            "10,000": Decimal("10000"),
+        }
+        for token, expected in unit_cases.items():
+            with self.subTest(token=token):
+                self.assertEqual(plugin_main.parse_amount_token(token), expected)
+        self.assertIsNone(plugin_main.parse_amount_token("abc"))
+
+        plugin, _, _ = self._history_plugin(text_mode=True)
+        conversion_cases = [
+            ("/fx 1万 日汇", ("结汇可得", "415.03 人民币 (CNY)")),
+            ("/fx 5万 日汇", ("2,075.15 人民币 (CNY)",)),
+            ("/fx 2.5k 日汇", ("103.76 人民币 (CNY)",)),
+            ("/fx 3千 日汇", ("124.51 人民币 (CNY)",)),
+            ("/fx 1.5w 日汇", ("622.55 人民币 (CNY)",)),
+            ("/fx 1w 人民币 日汇", ("人民币 (CNY) → 日元 (JPY)", "购汇可得")),
+            ("/fx 2w usd jpy", ("美元 (USD) → 日元 (JPY)",)),
+            ("/fx 1w 人民币", ("无需换算",)),
+            ("/fx 日汇 1.0w", ("结汇可得",)),
+            ("/fx 日汇 999w", ("结汇可得",)),
+        ]
+        for command, needles in conversion_cases:
+            with self.subTest(conversion=command):
+                reply = await self.run_command(plugin, command)
+                self.assertNotIn("中国银行历史牌价", reply)
+                for needle in needles:
+                    self.assertIn(needle, reply)
+
+        history_cases = [
+            ("/fx 日汇 1w", "近 1 周"),
+            ("/fx 日汇 4w", "近 4 周"),
+            ("/fx 1w 日汇", "近 1 周"),
+        ]
+        for command, period in history_cases:
+            with self.subTest(history=command):
+                reply = await self.run_command(plugin, command)
+                self.assertIn("中国银行历史牌价 · 日元 (JPY)", reply)
+                self.assertIn(period, reply)
+                self.assertNotIn("结汇可得", reply)
+
+    async def test_conversion_output_modes_and_theme(self) -> None:
+        default_plugin, _, _ = self.build_plugin(text_mode=False)
+        self.assertEqual(default_plugin._card_theme(), "dark")
+        image_result = await self.run_command_result(
+            default_plugin, "/fx 10000 日汇"
+        )
+        self.assertEqual(image_result.kind, "image")
+        with Image.open(image_result.image_path) as image:
+            self.assertEqual(image.size[0], 560)
+
+        text_plugin, _, _ = self.build_plugin(
+            {"data_and_display": {"convert_output_mode": "仅文字"}},
+            text_mode=False,
+        )
+        text_result = await self.run_command_result(
+            text_plugin, "/fx 10000 日汇"
+        )
+        self.assertEqual(text_result.kind, "plain")
+        self.assertIn("415.03 人民币 (CNY)", text_result.get_plain_text())
+
+        both_plugin, _, _ = self.build_plugin(
+            {"data_and_display": {"convert_output_mode": "文字 + 图片"}},
+            text_mode=False,
+        )
+        both_result = await self.run_command_result(
+            both_plugin, "/fx 10000 日汇"
+        )
+        self.assertEqual(both_result.kind, "chain")
+        self.assertIsInstance(both_result.chain[0], Comp.Plain)
+        self.assertIsInstance(both_result.chain[1], Comp.Image)
+        self.assertIn("415.03 人民币 (CNY)", both_result.chain[0].text)
+        self.assertTrue(Path(both_result.chain[1].path).is_file())
+
+        fallback_plugin, _, _ = self.build_plugin(text_mode=False)
+        with patch.object(
+            fallback_plugin._renderer,
+            "render_conversion_card",
+            side_effect=ChartRenderError("no font"),
+        ):
+            fallback = await self.run_command_result(
+                fallback_plugin, "/fx 10000 日汇"
+            )
+        self.assertEqual(fallback.kind, "plain")
+        self.assertIn("415.03 人民币 (CNY)", fallback.get_plain_text())
+
+        light_plugin, _, _ = self.build_plugin(
+            {"data_and_display": {"card_theme": "浅色简约"}},
+            text_mode=False,
+        )
+        self.assertEqual(light_plugin._card_theme(), "light")
+        light_result = await self.run_command_result(light_plugin, "/fx 日汇")
+        self.assertEqual(light_result.kind, "image")
+        self.assertNotEqual(
+            Path(image_result.image_path).read_bytes(),
+            Path(light_result.image_path).read_bytes(),
+        )
+
+    async def test_render_uses_asyncio_to_thread(self) -> None:
+        plugin, _, _ = self._history_plugin(text_mode=False)
+        calls: list[Any] = []
+
+        async def fake_to_thread(func: Any, *args: Any, **kwargs: Any) -> Any:
+            calls.append(func)
+            return func(*args, **kwargs)
+
+        with patch.object(plugin_main.asyncio, "to_thread", new=fake_to_thread):
+            for index, command in enumerate(
+                ("/fx 日汇", "/fx 日汇 1w", "/fx 10000 日汇", "/fx help"),
+                start=1,
+            ):
+                with self.subTest(command=command):
+                    result = await self.run_command_result(plugin, command)
+                    self.assertEqual(result.kind, "image")
+                    self.assertEqual(len(calls), index)
+            text_result = await self.run_command_result(plugin, "/fx 日汇 文字")
+            self.assertEqual(text_result.kind, "plain")
+            self.assertEqual(len(calls), 4)
 
 
 # ---------------------------------------------------------------------------
@@ -3592,7 +4341,7 @@ class StaticReleaseChecksTest(unittest.TestCase):
         self.assertIn("/fx", meta["short_desc"])
         self.assertIn("LLM 工具", meta["short_desc"])
         self.assertIn("历史", meta["short_desc"])
-        self.assertEqual(meta["version"], "0.6.0")
+        self.assertEqual(meta["version"], "0.6.9")
         self.assertEqual(meta["author"], "Hikasa-aoyao")
         self.assertEqual(
             meta["repo"], "https://github.com/Hikasa-aoyao/astrbot_plugin_boc_fx"
@@ -3613,7 +4362,7 @@ class StaticReleaseChecksTest(unittest.TestCase):
             self.assertIn(keyword, desc)
         self.assertLessEqual(len(desc), 200)
 
-    def test_conf_schema_has_four_drawer_groups_and_twenty_one_leaves(self) -> None:
+    def test_conf_schema_has_four_drawer_groups_and_twenty_four_leaves(self) -> None:
         schema_text = (ROOT / "_conf_schema.json").read_text(encoding="utf-8")
         self.assertNotIn("allow_llm_tool", schema_text)
         self.assertNotIn("普通用户可用：", schema_text)
@@ -3676,6 +4425,9 @@ class StaticReleaseChecksTest(unittest.TestCase):
                     "spot_output_mode": ("string", "仅图片", "实时牌价输出形式"),
                     "history_output_mode": ("string", "仅图片", "历史牌价输出形式"),
                     "history_max_text_rows": ("int", 30, "历史纯文字最大行数"),
+                    "card_theme": ("string", "深色金融", "卡片主题配色"),
+                    "convert_output_mode": ("string", "仅图片", "金额换算输出形式"),
+                    "help_output_mode": ("string", "仅图片", "帮助说明输出形式"),
                 },
             },
             "network_and_cache": {
@@ -3724,7 +4476,7 @@ class StaticReleaseChecksTest(unittest.TestCase):
                         )
                         self.assertIsInstance(leaf.get("hint"), str)
                         self.assertGreaterEqual(len(leaf["hint"]), 10)
-        self.assertEqual(leaf_count, 21)
+        self.assertEqual(leaf_count, 24)
 
         expected_switch_hints = {
             "overview": "无参数触发 /fx 查看常用币种速览。",
@@ -3750,16 +4502,26 @@ class StaticReleaseChecksTest(unittest.TestCase):
 
         expected_new_hints = {
             "spot_output_mode": (
-                "作用于 /fx、/fx 日汇、/fx 日汇 美汇；默认本地生成竖版金融牌价卡，"
-                "缺中文字体时自动降级为纯文字。"
+                "作用于 /fx、/fx 日汇、/fx 日汇 美汇以及 query_boc_fx 对话工具；"
+                "默认本地生成竖版金融牌价卡，缺中文字体时自动降级为纯文字。"
             ),
             "history_output_mode": (
-                "作用于 /fx 日汇 1w / 1m / 1y 等区间查询；单日查询固定输出简洁文字，"
-                "跨日区间默认生成本地双折线走势图。"
+                "作用于 /fx 日汇 1w / 1m / 1y 等区间查询与 query_boc_fx 对话工具；"
+                "单日查询固定输出简洁文字，跨日区间默认生成本地双折线走势图。"
             ),
             "history_max_text_rows": (
                 "「仅文字」模式下超过该行数时自动按周/按月粒度对齐；"
                 "「自动（超行数出图）」模式下不超过该行数发文字列表、超过自动发折线图。"
+            ),
+            "card_theme": (
+                "控制本地生成的所有牌价卡、换算卡、帮助卡与走势图的配色主题。"
+            ),
+            "convert_output_mode": (
+                "作用于 /fx 金额换算与 query_boc_fx 换算；"
+                "单次在指令末尾加「文字」可临时输出纯文本。"
+            ),
+            "help_output_mode": (
+                "作用于 /fx help；发送 /fx help 文字可临时查看纯文字版。"
             ),
         }
         for key, hint in expected_new_hints.items():
@@ -3774,6 +4536,18 @@ class StaticReleaseChecksTest(unittest.TestCase):
         self.assertEqual(
             schema["data_and_display"]["items"]["history_output_mode"].get("options"),
             ["仅图片", "仅文字", "自动（超行数出图）", "文字 + 图片"],
+        )
+        self.assertEqual(
+            schema["data_and_display"]["items"]["card_theme"].get("options"),
+            ["深色金融", "浅色简约"],
+        )
+        self.assertEqual(
+            schema["data_and_display"]["items"]["convert_output_mode"].get("options"),
+            ["仅图片", "仅文字", "文字 + 图片"],
+        )
+        self.assertEqual(
+            schema["data_and_display"]["items"]["help_output_mode"].get("options"),
+            ["仅图片", "仅文字", "文字 + 图片"],
         )
         self.assertEqual(
             schema["network_and_cache"]["items"]["history_max_days"]["hint"],
@@ -3828,8 +4602,12 @@ class StaticReleaseChecksTest(unittest.TestCase):
 
     def test_readme_thanks_and_version(self) -> None:
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("0.6.9", readme)
         self.assertIn("0.6.0", readme)
-        self.assertIn("配置说明（21 项）", readme)
+        self.assertIn("配置说明（24 项）", readme)
+        self.assertIn("已直接发送到当前会话", readme)
+        self.assertIn("examples/convert_jpy.png", readme)
+        self.assertIn("examples/help_card.png", readme)
         for keyword in (
             "致谢",
             "Pillow",

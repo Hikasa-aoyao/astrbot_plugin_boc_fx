@@ -3,7 +3,7 @@ display_name: 中国银行外汇牌价查询
 short_desc: 查询中国银行官方实时与历史外汇牌价，支持 /fx 快捷指令、本地走势图与单按需 LLM 工具
 desc: |
   查询中国银行实时与历史外汇牌价，覆盖 45 个实时挂牌币种与主流币种历史走势。支持 /fx 快捷指令、本地离线绘图卡片、双向现汇换算、细粒度权限开关及单个按需 LLM 工具 query_boc_fx，纯按需拉取零后台任务（牌价仅供参考，以银行实际成交为准）。
-version: 0.6.0
+version: 0.6.9
 author: Hikasa-aoyao
 repo: https://github.com/Hikasa-aoyao/astrbot_plugin_boc_fx
 astrbot_version: ">=4.24.0,<5"

@@ -13,6 +13,7 @@ import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal, InvalidOperation
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -29,16 +30,22 @@ else:
 
 try:
     from .boc_client import (
+        CNY_CODE,
         FXRate,
+        _pick_quote,
         currency_label,
+        format_amount,
         format_decimal,
         latest_publish_time,
     )
     from .history_client import HistoryRecord, default_history_cache_path
 except ImportError:  # pragma: no cover - 兼容直接导入方式
     from boc_client import (  # type: ignore[no-redef]
+        CNY_CODE,
         FXRate,
+        _pick_quote,
         currency_label,
+        format_amount,
         format_decimal,
         latest_publish_time,
     )
@@ -72,6 +79,92 @@ BORDER = "#2A3444"
 
 SELL_RGB = (245, 114, 114)
 BUY_RGB = (66, 211, 164)
+
+
+@dataclass(frozen=True)
+class Theme:
+    key: str
+    bg: str
+    card: str
+    card_alt: str
+    card_dark: str
+    text: str
+    muted: str
+    gold: str
+    sell: str
+    buy: str
+    grid: str
+    border: str
+    badge_fill: str
+    warn_bg: str
+    notice_bg: str
+    notice_border: str
+    x_grid: str
+    mean_sell: str
+    mean_buy: str
+    spread_alpha: int = 24
+    sell_fill_alpha: int = 16
+    buy_fill_alpha: int = 12
+
+
+DARK_THEME = Theme(
+    key="dark",
+    bg=BG,
+    card=CARD,
+    card_alt=CARD_ALT,
+    card_dark=CARD_DARK,
+    text=TEXT,
+    muted=MUTED,
+    gold=GOLD,
+    sell=SELL,
+    buy=BUY,
+    grid=GRID,
+    border=BORDER,
+    badge_fill="#223044",
+    warn_bg="#2B2416",
+    notice_bg="#2A2218",
+    notice_border="#5C4A24",
+    x_grid="#1C2432",
+    mean_sell="#B79A55",
+    mean_buy="#5B9E8B",
+    spread_alpha=24,
+    sell_fill_alpha=16,
+    buy_fill_alpha=12,
+)
+
+LIGHT_THEME = Theme(
+    key="light",
+    bg="#EEF2F7",
+    card="#FFFFFF",
+    card_alt="#F2F5FA",
+    card_dark="#F8FAFD",
+    text="#16202C",
+    muted="#5B6878",
+    gold="#9A6700",
+    sell="#C23636",
+    buy="#0E7C5A",
+    grid="#DFE5EE",
+    border="#D5DCE7",
+    badge_fill="#E7EEF8",
+    warn_bg="#FFF4D6",
+    notice_bg="#FFF6DC",
+    notice_border="#E3C57A",
+    x_grid="#E5EBF3",
+    mean_sell="#9A7B2A",
+    mean_buy="#3F8F7C",
+    spread_alpha=22,
+    sell_fill_alpha=14,
+    buy_fill_alpha=10,
+)
+
+
+def get_theme(theme: str | Theme | None = None) -> Theme:
+    if isinstance(theme, Theme):
+        return theme
+    text = str(theme or "dark").strip().lower()
+    if text in {"light", "浅色", "浅色简约"}:
+        return LIGHT_THEME
+    return DARK_THEME
 
 
 def _ensure_pillow() -> None:
@@ -498,8 +591,22 @@ def build_spot_single_image(
     fallback_to_cash_when_no_spot: bool = True,
     from_stale_cache: bool = False,
     stale_notice: str = "",
+    theme: str = "dark",
 ) -> Any:
     _ensure_pillow()
+    palette = get_theme(theme)
+    BG = palette.bg
+    CARD = palette.card
+    CARD_ALT = palette.card_alt
+    TEXT = palette.text
+    MUTED = palette.muted
+    GOLD = palette.gold
+    SELL = palette.sell
+    BUY = palette.buy
+    BORDER = palette.border
+    WARN_BG = palette.warn_bg
+    NOTICE_BG = palette.notice_bg
+    NOTICE_BORDER = palette.notice_border
     width = 560
     show_cash_mode = (
         not rate.has_spot
@@ -599,7 +706,7 @@ def build_spot_single_image(
             draw,
             (content_left, title_top + 50, content_left + status_width, title_top + 74),
             9,
-            fill="#2B2416",
+            fill=WARN_BG,
             outline=GOLD,
             width=1.0,
         )
@@ -798,8 +905,8 @@ def build_spot_single_image(
             draw,
             (content_left, stale_top, content_right, stale_top + stale_height),
             10,
-            fill="#2A2218",
-            outline="#5C4A24",
+            fill=NOTICE_BG,
+            outline=NOTICE_BORDER,
             width=1.0,
         )
         _draw_text(
@@ -828,8 +935,22 @@ def build_spot_overview_image(
     fallback_to_cash_when_no_spot: bool = True,
     from_stale_cache: bool = False,
     stale_notice: str = "",
+    theme: str = "dark",
 ) -> Any:
     _ensure_pillow()
+    palette = get_theme(theme)
+    BG = palette.bg
+    CARD = palette.card
+    CARD_ALT = palette.card_alt
+    TEXT = palette.text
+    MUTED = palette.muted
+    GOLD = palette.gold
+    SELL = palette.sell
+    BUY = palette.buy
+    BORDER = palette.border
+    BADGE_FILL = palette.badge_fill
+    NOTICE_BG = palette.notice_bg
+    NOTICE_BORDER = palette.notice_border
     width = 680
     code_list = list(codes)
     margin = 16
@@ -949,7 +1070,7 @@ def build_spot_overview_image(
                 row_center + 13,
             ),
             8,
-            fill="#223044",
+            fill=BADGE_FILL,
             outline=BORDER,
             width=1.0,
         )
@@ -1062,8 +1183,8 @@ def build_spot_overview_image(
             draw,
             (content_left, stale_top, content_right, stale_top + stale_height),
             10,
-            fill="#2A2218",
-            outline="#5C4A24",
+            fill=NOTICE_BG,
+            outline=NOTICE_BORDER,
             width=1.0,
         )
         _draw_text(
@@ -1234,8 +1355,28 @@ def build_history_chart_image(
     records: Sequence[HistoryRecord],
     currency_label_text: str,
     period_label: str,
+    *,
+    theme: str = "dark",
 ) -> Any:
     _ensure_pillow()
+    palette = get_theme(theme)
+    BG = palette.bg
+    CARD = palette.card
+    CARD_ALT = palette.card_alt
+    CARD_DARK = palette.card_dark
+    TEXT = palette.text
+    MUTED = palette.muted
+    GOLD = palette.gold
+    SELL = palette.sell
+    BUY = palette.buy
+    GRID = palette.grid
+    BORDER = palette.border
+    MEAN_SELL = palette.mean_sell
+    MEAN_BUY = palette.mean_buy
+    X_GRID = palette.x_grid
+    SPREAD_ALPHA = palette.spread_alpha
+    SELL_FILL_ALPHA = palette.sell_fill_alpha
+    BUY_FILL_ALPHA = palette.buy_fill_alpha
     valid = sorted(
         (
             record
@@ -1367,7 +1508,7 @@ def build_history_chart_image(
         x = map_x(index)
         draw.line(
             [_point(x, plot_top), _point(x, plot_bottom)],
-            fill="#1C2432",
+            fill=X_GRID,
             width=_px(1.0),
         )
         _draw_text(
@@ -1385,7 +1526,7 @@ def build_history_chart_image(
         draw,
         (plot_left, mean_y_sell),
         (plot_right, mean_y_sell),
-        "#B79A55",
+        MEAN_SELL,
         1.2,
         6,
         4,
@@ -1394,7 +1535,7 @@ def build_history_chart_image(
         draw,
         (plot_left, mean_y_buy),
         (plot_right, mean_y_buy),
-        "#5B9E8B",
+        MEAN_BUY,
         1.2,
         6,
         4,
@@ -1406,7 +1547,7 @@ def build_history_chart_image(
         spread_polygon = sell_points + list(reversed(buy_points))
         overlay_draw.polygon(
             [_point(x, y) for x, y in spread_polygon],
-            fill=_rgba(SELL, 24),
+            fill=_rgba(SELL, SPREAD_ALPHA),
         )
         sell_fill = sell_points + [
             (plot_right, plot_bottom),
@@ -1414,7 +1555,7 @@ def build_history_chart_image(
         ]
         overlay_draw.polygon(
             [_point(x, y) for x, y in sell_fill],
-            fill=_rgba(SELL, 16),
+            fill=_rgba(SELL, SELL_FILL_ALPHA),
         )
         buy_fill = buy_points + [
             (plot_right, plot_bottom),
@@ -1422,7 +1563,7 @@ def build_history_chart_image(
         ]
         overlay_draw.polygon(
             [_point(x, y) for x, y in buy_fill],
-            fill=_rgba(BUY, 12),
+            fill=_rgba(BUY, BUY_FILL_ALPHA),
         )
     image = Image.alpha_composite(image, overlay)
     draw = ImageDraw.Draw(image)
@@ -1437,8 +1578,8 @@ def build_history_chart_image(
             _ellipse(draw, point, 4.0, fill=CARD_DARK, outline=BUY, width=1.8)
 
     mean_label_entries = [
-        ("卖均", average_sell, mean_y_sell, "#B79A55", True),
-        ("买均", average_buy, mean_y_buy, "#5B9E8B", False),
+        ("卖均", average_sell, mean_y_sell, MEAN_SELL, True),
+        ("买均", average_buy, mean_y_buy, MEAN_BUY, False),
     ]
     mean_layout = _place_mean_labels(
         draw, mean_label_entries, plot_left, plot_right, plot_top, plot_bottom
@@ -1587,6 +1728,627 @@ def build_history_chart_image(
 
 
 # ---------------------------------------------------------------------------
+# 帮助速查卡
+# ---------------------------------------------------------------------------
+
+
+def _normalize_help_sections(
+    sections: Sequence[Any] | None,
+) -> list[tuple[str, list[tuple[str, str]]]]:
+    normalized: list[tuple[str, list[tuple[str, str]]]] = []
+    for section in sections or ():
+        if isinstance(section, Mapping):
+            title = str(section.get("title", "")).strip()
+            raw_items = section.get("items", [])
+        else:
+            title = str(getattr(section, "title", "")).strip()
+            raw_items = getattr(section, "items", [])
+        items: list[tuple[str, str]] = []
+        for item in raw_items:
+            if isinstance(item, Mapping):
+                command = str(item.get("command", "")).strip()
+                description = str(item.get("description", "")).strip()
+            elif isinstance(item, (list, tuple)):
+                command = str(item[0]).strip() if len(item) > 0 else ""
+                description = str(item[1]).strip() if len(item) > 1 else ""
+            else:
+                continue
+            if command:
+                items.append((command, description))
+        if items:
+            normalized.append((title, items))
+    return normalized
+
+
+def build_help_image(
+    sections: Sequence[Any],
+    *,
+    title: str = "中国银行外汇牌价查询 · 使用说明",
+    subtitle: str = "",
+    footer: str = "",
+    theme: str = "dark",
+) -> Any:
+    _ensure_pillow()
+    palette = get_theme(theme)
+    BG = palette.bg
+    CARD = palette.card
+    CARD_ALT = palette.card_alt
+    TEXT = palette.text
+    MUTED = palette.muted
+    GOLD = palette.gold
+    BORDER = palette.border
+    BADGE_FILL = palette.badge_fill
+
+    width = 760
+    content_left = 44
+    content_right = width - 44
+    normalized = _normalize_help_sections(sections)
+    sections_top = 150.0 if subtitle else 124.0
+    row_height = 42.0
+    card_padding = 10.0
+    section_header_height = 30.0
+    section_gap = 18.0
+
+    block_heights: list[float] = []
+    for _, items in normalized:
+        card_height = card_padding * 2 + row_height * len(items)
+        block_heights.append(section_header_height + card_height + section_gap)
+    if not normalized:
+        block_heights = [104.0]
+    cursor = sections_top + sum(block_heights)
+    footer_y = cursor + 2.0
+    footer_height = 18.0 if footer else 0.0
+    height = int(math.ceil(footer_y + footer_height + 28.0))
+
+    image = Image.new("RGBA", (_px(width), _px(height)), _rgba(BG, 255))
+    draw = ImageDraw.Draw(image)
+    _round_rect(
+        draw,
+        (16, 14, width - 16, height - 14),
+        22,
+        fill=CARD,
+        outline=BORDER,
+        width=1.0,
+    )
+
+    _draw_text(
+        draw, (content_left, 32), "BOC FX · 指令速查", 14, GOLD, bold=True
+    )
+    _draw_text(
+        draw,
+        (content_right, 34),
+        "v0.6.9 · 尾部加「文字」可临时输出纯文本",
+        11,
+        MUTED,
+        anchor="ra",
+    )
+    _draw_text(draw, (content_left, 66), title, 24, TEXT, bold=True)
+    if subtitle:
+        _draw_text(draw, (content_left, 108), subtitle, 12, MUTED)
+
+    cursor_y = sections_top
+    if not normalized:
+        _round_rect(
+            draw,
+            (content_left, cursor_y, content_right, cursor_y + 84),
+            14,
+            fill=CARD_ALT,
+            outline=BORDER,
+            width=1.0,
+        )
+        _draw_text(
+            draw,
+            ((content_left + content_right) / 2, cursor_y + 42),
+            "当前暂无可用的指令",
+            15,
+            MUTED,
+            anchor="mm",
+        )
+    for (section_title, items), block_height in zip(normalized, block_heights):
+        if section_title:
+            _round_rect(
+                draw,
+                (content_left, cursor_y + 5, content_left + 4, cursor_y + 21),
+                2,
+                fill=GOLD,
+            )
+            _draw_text(
+                draw,
+                (content_left + 12, cursor_y + 13),
+                section_title,
+                15,
+                GOLD,
+                bold=True,
+                anchor="lm",
+            )
+        card_top = cursor_y + section_header_height
+        card_height = card_padding * 2 + row_height * len(items)
+        _round_rect(
+            draw,
+            (content_left, card_top, content_right, card_top + card_height),
+            14,
+            fill=CARD_ALT,
+            outline=BORDER,
+            width=1.0,
+        )
+        row_y = card_top + card_padding
+        for command, description in items:
+            row_center = row_y + row_height / 2
+            pill_width = max(56.0, _measure_text(draw, command, 12, True)[0] + 24)
+            _round_rect(
+                draw,
+                (
+                    content_left + 16,
+                    row_center - 13,
+                    content_left + 16 + pill_width,
+                    row_center + 13,
+                ),
+                8,
+                fill=BADGE_FILL,
+                outline=BORDER,
+                width=1.0,
+            )
+            _draw_text(
+                draw,
+                (content_left + 16 + pill_width / 2, row_center),
+                command,
+                12,
+                GOLD,
+                bold=True,
+                anchor="mm",
+            )
+            if description:
+                _draw_text(
+                    draw,
+                    (content_left + 16 + pill_width + 14, row_center),
+                    description,
+                    13,
+                    TEXT,
+                    anchor="lm",
+                )
+            row_y += row_height
+        cursor_y += block_height
+
+    if footer:
+        _draw_text(draw, (content_left, footer_y), footer, 11, MUTED)
+
+    return _finalize(image, width, height)
+
+
+def render_help_card_image(
+    sections: Sequence[Any],
+    *,
+    title: str = "中国银行外汇牌价查询 · 使用说明",
+    subtitle: str = "",
+    footer: str = "",
+    theme: str = "dark",
+) -> Any:
+    return build_help_image(
+        sections,
+        title=title,
+        subtitle=subtitle,
+        footer=footer,
+        theme=theme,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 金额换算竖版卡片
+# ---------------------------------------------------------------------------
+
+
+def _parse_card_amount(amount: Any) -> Decimal:
+    if isinstance(amount, Decimal):
+        value = amount
+    else:
+        try:
+            value = Decimal(str(amount).strip().replace(",", ""))
+        except (InvalidOperation, ValueError, TypeError) as exc:
+            raise ChartRenderError("金额格式不正确，无法生成换算卡片。") from exc
+    if not value.is_finite() or value <= 0:
+        raise ChartRenderError("金额必须大于 0，无法生成换算卡片。")
+    return value
+
+
+def _format_card_amount(value: Decimal) -> str:
+    if value == value.to_integral_value():
+        return f"{int(value):,}"
+    text = format(value.normalize(), "f")
+    sign = "-" if text.startswith("-") else ""
+    body = text.lstrip("+-")
+    integer_part, _, fraction = body.partition(".")
+    grouped = f"{int(integer_part):,}" if integer_part else "0"
+    return f"{sign}{grouped}" + (f".{fraction}" if fraction else "")
+
+
+def _short_currency_name(code: str, rates: Mapping[str, FXRate]) -> str:
+    if code == CNY_CODE:
+        return "人民币"
+    label = currency_label(code, rates)
+    return label.split(" (")[0] or code
+
+
+def build_conversion_image(
+    amount: Any,
+    source_code: str,
+    target_code: str | None,
+    rates: Mapping[str, FXRate],
+    *,
+    fallback_to_cash_when_no_spot: bool = True,
+    from_stale_cache: bool = False,
+    stale_notice: str = "",
+    theme: str = "dark",
+) -> Any:
+    _ensure_pillow()
+    palette = get_theme(theme)
+    BG = palette.bg
+    CARD = palette.card
+    CARD_ALT = palette.card_alt
+    TEXT = palette.text
+    MUTED = palette.muted
+    GOLD = palette.gold
+    SELL = palette.sell
+    BUY = palette.buy
+    BORDER = palette.border
+    WARN_BG = palette.warn_bg
+    NOTICE_BG = palette.notice_bg
+    NOTICE_BORDER = palette.notice_border
+
+    amount_value = _parse_card_amount(amount)
+    source = str(source_code or "").strip().upper()
+    target = str(target_code or CNY_CODE).strip().upper()
+    if source == CNY_CODE and target == CNY_CODE:
+        raise ChartRenderError("源币种和目标币种都是人民币，无需换算。")
+    if source == target:
+        raise ChartRenderError("同一币种，无需换算。")
+
+    source_name = _short_currency_name(source, rates)
+    target_name = _short_currency_name(target, rates)
+    amount_text = _format_card_amount(amount_value)
+
+    publish_rates: list[FXRate] = []
+    status_cash = False
+    show_status = False
+    quotes: list[Any] = []
+    structure = "foreign_to_cny"
+    title = f"{amount_text} {source_name} → {target_name}"
+    info_left_label = "买卖差价"
+    info_left_value = "暂无"
+
+    if source != CNY_CODE and target == CNY_CODE:
+        structure = "foreign_to_cny"
+        rate = rates.get(source)
+        if rate is None:
+            raise ChartRenderError(
+                f"中行最新牌价中暂未找到 {currency_label(source, rates)}，无法生成换算卡片。"
+            )
+        publish_rates.append(rate)
+        buy = _pick_quote(rate, "buy", fallback_to_cash_when_no_spot)
+        sell = _pick_quote(rate, "sell", fallback_to_cash_when_no_spot)
+        if buy is None or sell is None:
+            raise ChartRenderError("缺少可用牌价，无法生成换算卡片。")
+        status_cash = buy.is_cash or sell.is_cash
+        show_status = status_cash
+        cny_buy = amount_value * buy.value / Decimal(100)
+        cny_sell = amount_value * sell.value / Decimal(100)
+        quotes = [(sell, cny_sell), (buy, cny_buy)]
+        info_left_label = "买卖差价"
+        info_left_value = format_amount(abs(cny_sell - cny_buy))
+        title = f"{amount_text} {source_name} → 人民币"
+    elif source == CNY_CODE:
+        structure = "cny_to_foreign"
+        rate = rates.get(target)
+        if rate is None:
+            raise ChartRenderError(
+                f"中行最新牌价中暂未找到 {currency_label(target, rates)}，无法生成换算卡片。"
+            )
+        publish_rates.append(rate)
+        sell = _pick_quote(rate, "sell", fallback_to_cash_when_no_spot)
+        if sell is None:
+            raise ChartRenderError("缺少可用牌价，无法生成换算卡片。")
+        status_cash = sell.is_cash
+        show_status = status_cash
+        result = amount_value * Decimal(100) / sell.value
+        quotes = [(sell, result)]
+        info_left_label = f"所用{sell.label}"
+        info_left_value = format_decimal(sell.value)
+        title = f"{amount_text} 人民币 → {target_name}"
+    else:
+        structure = "cross"
+        source_rate = rates.get(source)
+        target_rate = rates.get(target)
+        if source_rate is None:
+            raise ChartRenderError(
+                f"中行最新牌价中暂未找到 {currency_label(source, rates)}，无法生成换算卡片。"
+            )
+        if target_rate is None:
+            raise ChartRenderError(
+                f"中行最新牌价中暂未找到 {currency_label(target, rates)}，无法生成换算卡片。"
+            )
+        publish_rates.extend([source_rate, target_rate])
+        buy = _pick_quote(source_rate, "buy", fallback_to_cash_when_no_spot)
+        sell = _pick_quote(target_rate, "sell", fallback_to_cash_when_no_spot)
+        if buy is None or sell is None:
+            raise ChartRenderError("缺少可用牌价，无法生成换算卡片。")
+        status_cash = buy.is_cash or sell.is_cash
+        show_status = status_cash
+        cny = amount_value * buy.value / Decimal(100)
+        result = cny * Decimal(100) / sell.value
+        quotes = [(buy, cny), (sell, result)]
+        target_buy = _pick_quote(
+            target_rate, "buy", fallback_to_cash_when_no_spot
+        )
+        info_left_label = "买卖差价"
+        if target_buy is not None:
+            info_left_value = format_decimal(abs(sell.value - target_buy.value))
+        else:
+            info_left_value = "暂无"
+        title = f"{amount_text} {source_name} → {target_name}"
+
+    has_stale = bool(from_stale_cache)
+    width = 560
+    content_left = 36
+    content_right = width - 36
+    title_top = 76
+    status_top = title_top + 68 if show_status else None
+    cards_top = 186.0 if show_status else 138.0
+    quote_height = 112.0
+    quote_gap = 14.0
+    if structure == "cny_to_foreign":
+        cards_height = 124.0
+    else:
+        cards_height = quote_height * 2 + quote_gap
+    info_top = cards_top + cards_height + 16.0
+    info_height = 68.0
+    cursor = info_top + info_height
+    stale_top = cursor + 14.0 if has_stale else None
+    stale_height = 40.0
+    if has_stale and stale_top is not None:
+        cursor = stale_top + stale_height
+    footer_top = cursor + 18.0
+    footer_height = 18.0
+    height = int(math.ceil(footer_top + footer_height + 28.0))
+
+    image = Image.new("RGBA", (_px(width), _px(height)), _rgba(BG, 255))
+    draw = ImageDraw.Draw(image)
+    _round_rect(
+        draw,
+        (16, 14, width - 16, height - 14),
+        22,
+        fill=CARD,
+        outline=BORDER,
+        width=1.0,
+    )
+
+    _draw_text(
+        draw, (content_left, 32), "BOC · 现汇金额换算", 14, GOLD, bold=True
+    )
+    _draw_text(
+        draw,
+        (content_right, 34),
+        "100 外币兑人民币",
+        12,
+        MUTED,
+        anchor="ra",
+    )
+    _draw_text(draw, (content_left, title_top), title, 26, TEXT, bold=True)
+    _draw_text(
+        draw,
+        (content_left, title_top + 42),
+        "现汇口径 · 本地实时牌价计算",
+        12,
+        MUTED,
+    )
+    if show_status and status_top is not None:
+        status_text = "无现汇牌价 · 现钞参考"
+        status_width = _measure_text(draw, status_text, 12, True)[0] + 20
+        _round_rect(
+            draw,
+            (
+                content_left,
+                status_top - 6,
+                content_left + status_width,
+                status_top + 18,
+            ),
+            9,
+            fill=WARN_BG,
+            outline=GOLD,
+            width=1.0,
+        )
+        _draw_text(
+            draw,
+            (content_left + 10, status_top + 6),
+            status_text,
+            12,
+            GOLD,
+            bold=True,
+            anchor="lm",
+        )
+
+    def draw_result_card(
+        top: float,
+        height_value: float,
+        accent: str,
+        label: str,
+        sub_label: str,
+        value_text: str,
+        code_text: str,
+    ) -> None:
+        _round_rect(
+            draw,
+            (content_left, top, content_right, top + height_value),
+            16,
+            fill=CARD_ALT,
+            outline=BORDER,
+            width=1.0,
+        )
+        _round_rect(
+            draw,
+            (
+                content_left + 16,
+                top + 18,
+                content_left + 22,
+                top + height_value - 18,
+            ),
+            3,
+            fill=accent,
+        )
+        _draw_text(
+            draw,
+            (content_left + 38, top + 14),
+            label,
+            17,
+            accent,
+            bold=True,
+        )
+        _draw_text(
+            draw,
+            (content_left + 38, top + 41),
+            sub_label,
+            12,
+            MUTED,
+        )
+        _draw_text(
+            draw,
+            (content_left + 38, top + 56),
+            value_text,
+            40,
+            TEXT,
+            bold=True,
+        )
+        _draw_text(
+            draw,
+            (content_right - 20, top + height_value - 16),
+            code_text,
+            14,
+            MUTED,
+            bold=True,
+            anchor="rm",
+        )
+
+    if structure == "foreign_to_cny":
+        sell_quote, sell_result = quotes[0]
+        buy_quote, buy_result = quotes[1]
+        draw_result_card(
+            cards_top,
+            quote_height,
+            SELL,
+            "购汇需要",
+            f"人民币买外币 · 按{sell_quote.label} {format_decimal(sell_quote.value)}",
+            format_amount(sell_result),
+            "CNY",
+        )
+        draw_result_card(
+            cards_top + quote_height + quote_gap,
+            quote_height,
+            BUY,
+            "结汇可得",
+            f"外币换人民币 · 按{buy_quote.label} {format_decimal(buy_quote.value)}",
+            format_amount(buy_result),
+            "CNY",
+        )
+    elif structure == "cny_to_foreign":
+        sell_quote, result_value = quotes[0]
+        draw_result_card(
+            cards_top,
+            124.0,
+            SELL,
+            "购汇可得",
+            f"人民币购汇 · 按{sell_quote.label} {format_decimal(sell_quote.value)}",
+            format_amount(result_value),
+            target,
+        )
+    else:
+        buy_quote, cny_value = quotes[0]
+        sell_quote, result_value = quotes[1]
+        draw_result_card(
+            cards_top,
+            quote_height,
+            BUY,
+            "第一步 · 结汇可得人民币",
+            f"按 {source_name} {buy_quote.label} {format_decimal(buy_quote.value)}",
+            format_amount(cny_value),
+            "CNY",
+        )
+        draw_result_card(
+            cards_top + quote_height + quote_gap,
+            quote_height,
+            SELL,
+            f"第二步 · 人民币购汇得{target_name}",
+            f"按 {target_name} {sell_quote.label} {format_decimal(sell_quote.value)}",
+            format_amount(result_value),
+            target,
+        )
+
+    _round_rect(
+        draw,
+        (content_left, info_top, content_right, info_top + info_height),
+        14,
+        fill=CARD_ALT,
+        outline=BORDER,
+        width=1.0,
+    )
+    mid_x = (content_left + content_right) / 2
+    draw.line(
+        [_point(mid_x, info_top + 14), _point(mid_x, info_top + info_height - 14)],
+        fill=BORDER,
+        width=_px(1.0),
+    )
+    _draw_text(draw, (content_left + 20, info_top + 13), info_left_label, 11, MUTED)
+    _draw_text(
+        draw,
+        (content_left + 20, info_top + 34),
+        info_left_value,
+        18,
+        TEXT,
+        bold=True,
+    )
+    _draw_text(draw, (mid_x + 20, info_top + 13), "中行发布时间", 11, MUTED)
+    published = latest_publish_time(publish_rates) if publish_rates else ""
+    _draw_text(
+        draw,
+        (mid_x + 20, info_top + 37),
+        published or "暂无",
+        13,
+        TEXT,
+        bold=True,
+    )
+
+    if has_stale and stale_top is not None:
+        notice_text = (
+            stale_notice.strip()
+            if stale_notice and len(stale_notice.strip()) <= 34
+            else "提示：实时抓取失败，以上为最近一次成功获取的缓存数据"
+        )
+        _round_rect(
+            draw,
+            (content_left, stale_top, content_right, stale_top + stale_height),
+            10,
+            fill=NOTICE_BG,
+            outline=NOTICE_BORDER,
+            width=1.0,
+        )
+        _draw_text(
+            draw,
+            ((content_left + content_right) / 2, stale_top + stale_height / 2),
+            notice_text,
+            12,
+            GOLD,
+            anchor="mm",
+        )
+
+    _draw_text(
+        draw,
+        (content_left, footer_top),
+        "数据来源：中国银行官网外汇牌价 · 仅供参考，实际成交以中国银行各渠道为准",
+        11,
+        MUTED,
+    )
+
+    return _finalize(image, width, height)
+
+
+# ---------------------------------------------------------------------------
 # 临时 PNG 落盘与清理
 # ---------------------------------------------------------------------------
 
@@ -1655,6 +2417,7 @@ class ChartRenderer:
         fallback_to_cash_when_no_spot: bool = True,
         from_stale_cache: bool = False,
         stale_notice: str = "",
+        theme: str = "dark",
     ) -> Path:
         image = build_spot_single_image(
             rate,
@@ -1662,6 +2425,7 @@ class ChartRenderer:
             fallback_to_cash_when_no_spot=fallback_to_cash_when_no_spot,
             from_stale_cache=from_stale_cache,
             stale_notice=stale_notice,
+            theme=theme,
         )
         return self._save_image(image, "spot_single")
 
@@ -1675,6 +2439,7 @@ class ChartRenderer:
         fallback_to_cash_when_no_spot: bool = True,
         from_stale_cache: bool = False,
         stale_notice: str = "",
+        theme: str = "dark",
     ) -> Path:
         image = build_spot_overview_image(
             rates,
@@ -1684,6 +2449,7 @@ class ChartRenderer:
             fallback_to_cash_when_no_spot=fallback_to_cash_when_no_spot,
             from_stale_cache=from_stale_cache,
             stale_notice=stale_notice,
+            theme=theme,
         )
         return self._save_image(image, "spot_overview")
 
@@ -1692,11 +2458,55 @@ class ChartRenderer:
         records: Sequence[HistoryRecord],
         currency_label_text: str,
         period_label: str,
+        *,
+        theme: str = "dark",
     ) -> Path:
         image = build_history_chart_image(
-            records, currency_label_text, period_label
+            records, currency_label_text, period_label, theme=theme
         )
         return self._save_image(image, "history")
+
+    def render_conversion_card(
+        self,
+        amount: Any,
+        source_code: str,
+        target_code: str | None,
+        rates: Mapping[str, FXRate],
+        *,
+        fallback_to_cash_when_no_spot: bool = True,
+        from_stale_cache: bool = False,
+        stale_notice: str = "",
+        theme: str = "dark",
+    ) -> Path:
+        image = build_conversion_image(
+            amount,
+            source_code,
+            target_code,
+            rates,
+            fallback_to_cash_when_no_spot=fallback_to_cash_when_no_spot,
+            from_stale_cache=from_stale_cache,
+            stale_notice=stale_notice,
+            theme=theme,
+        )
+        return self._save_image(image, "conversion")
+
+    def render_help_card(
+        self,
+        sections: Sequence[Any],
+        *,
+        title: str = "中国银行外汇牌价查询 · 使用说明",
+        subtitle: str = "",
+        footer: str = "",
+        theme: str = "dark",
+    ) -> Path:
+        image = build_help_image(
+            sections,
+            title=title,
+            subtitle=subtitle,
+            footer=footer,
+            theme=theme,
+        )
+        return self._save_image(image, "help")
 
 
 def render_spot_single_card(
@@ -1707,6 +2517,7 @@ def render_spot_single_card(
     fallback_to_cash_when_no_spot: bool = True,
     from_stale_cache: bool = False,
     stale_notice: str = "",
+    theme: str = "dark",
 ) -> Path:
     return ChartRenderer(charts_dir=charts_dir).render_spot_single_card(
         rate,
@@ -1714,6 +2525,7 @@ def render_spot_single_card(
         fallback_to_cash_when_no_spot=fallback_to_cash_when_no_spot,
         from_stale_cache=from_stale_cache,
         stale_notice=stale_notice,
+        theme=theme,
     )
 
 
@@ -1727,6 +2539,7 @@ def render_spot_overview_card(
     fallback_to_cash_when_no_spot: bool = True,
     from_stale_cache: bool = False,
     stale_notice: str = "",
+    theme: str = "dark",
 ) -> Path:
     return ChartRenderer(charts_dir=charts_dir).render_spot_overview_card(
         rates,
@@ -1736,6 +2549,7 @@ def render_spot_overview_card(
         fallback_to_cash_when_no_spot=fallback_to_cash_when_no_spot,
         from_stale_cache=from_stale_cache,
         stale_notice=stale_notice,
+        theme=theme,
     )
 
 
@@ -1745,7 +2559,50 @@ def render_history_chart(
     period_label: str,
     *,
     charts_dir: Path | str | None = None,
+    theme: str = "dark",
 ) -> Path:
     return ChartRenderer(charts_dir=charts_dir).render_history_chart(
-        records, currency_label_text, period_label
+        records, currency_label_text, period_label, theme=theme
+    )
+
+
+def render_conversion_card(
+    amount: Any,
+    source_code: str,
+    target_code: str | None,
+    rates: Mapping[str, FXRate],
+    *,
+    fallback_to_cash_when_no_spot: bool = True,
+    from_stale_cache: bool = False,
+    stale_notice: str = "",
+    theme: str = "dark",
+    charts_dir: Path | str | None = None,
+) -> Path:
+    return ChartRenderer(charts_dir=charts_dir).render_conversion_card(
+        amount,
+        source_code,
+        target_code,
+        rates,
+        fallback_to_cash_when_no_spot=fallback_to_cash_when_no_spot,
+        from_stale_cache=from_stale_cache,
+        stale_notice=stale_notice,
+        theme=theme,
+    )
+
+
+def render_help_card(
+    sections: Sequence[Any],
+    *,
+    title: str = "中国银行外汇牌价查询 · 使用说明",
+    subtitle: str = "",
+    footer: str = "",
+    theme: str = "dark",
+    charts_dir: Path | str | None = None,
+) -> Path:
+    return ChartRenderer(charts_dir=charts_dir).render_help_card(
+        sections,
+        title=title,
+        subtitle=subtitle,
+        footer=footer,
+        theme=theme,
     )
