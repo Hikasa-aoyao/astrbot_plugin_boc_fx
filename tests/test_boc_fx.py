@@ -10,18 +10,31 @@ import ast
 import asyncio
 import importlib.util
 import json
+import os
 import re
+import shutil
 import sys
+import tempfile
+import time
 import unittest
+import uuid
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlparse
+
+from astrbot.core.message import components as Comp
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import boc_client  # noqa: E402
+import chart_renderer  # noqa: E402
+import history_client  # noqa: E402
 from boc_client import (  # noqa: E402
     CNY_CODE,
     CURRENCIES,
@@ -38,6 +51,35 @@ from boc_client import (  # noqa: E402
     resolve_currency,
     resolve_currency_code,
 )
+from chart_renderer import (  # noqa: E402
+    ChartRenderError,
+    ChartRenderer,
+    ExtremeAnchor,
+    build_history_chart_image,
+    build_spot_overview_image,
+    build_spot_single_image,
+    compute_nice_axis,
+    nice_step,
+    plan_extreme_labels,
+)
+from history_client import (  # noqa: E402
+    HISTORY_FOOTER_TEXT,
+    HISTORY_SOURCE_TEXT,
+    HISTORY_SUPPORTED_CODES,
+    HistoryClient,
+    HistoryError,
+    HistoryRecord,
+    HistoryTimeQuery,
+    align_history_rows,
+    build_history_url,
+    format_history_range,
+    format_history_single,
+    is_history_time_token,
+    is_supported_history_code,
+    parse_history_time,
+    parse_sina_history_html,
+    unsupported_history_message,
+)
 
 
 def _load_plugin_main():
@@ -53,6 +95,13 @@ def _load_plugin_main():
 
 
 plugin_main = _load_plugin_main()
+
+TEST_DATA_ROOT = Path(tempfile.gettempdir()) / f"boc_fx_unit_{uuid.uuid4().hex}"
+TEST_DATA_ROOT.mkdir(parents=True, exist_ok=True)
+
+
+def tearDownModule() -> None:
+    shutil.rmtree(TEST_DATA_ROOT, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -173,6 +222,176 @@ def sample_rates() -> dict[str, FXRate]:
     return parse_boc_html(BOC_HTML_8COL)
 
 
+# 新浪财经中国银行历史外汇牌价归档样本（真实结构）
+SINA_HISTORY_HTML_JPY = """<!DOCTYPE html>
+<html><head><meta charset="gb2312"><title>日元兑人民币外汇牌价</title></head>
+<body>
+<div id="data_table">
+<table class="list_table">
+  <tr class="head">
+    <td>日期</td>
+    <td>中行汇买价(元)</td>
+    <td>中行钞买价(元)</td>
+    <td>中行钞卖价/汇卖价</td>
+    <td>央行中间价</td>
+    <td>中行折算价</td>
+  </tr>
+  <tr>
+    <td class="date">2026-12-18</td>
+    <td>4.1416</td><td>4.1416</td><td>4.1736</td><td>4.1495</td><td>4.1495</td>
+  </tr>
+  <tr class="blue">
+    <td>2026-12-17</td>
+    <td>4.1354</td><td>4.1354</td><td>4.1674</td><td>4.1427</td><td>4.1427</td>
+  </tr>
+  <tr>
+    <td>2026-12-12</td>
+    <td>4.1244</td><td>4.1244</td><td>4.1562</td><td>--</td><td>4.1492</td>
+  </tr>
+</table>
+</div>
+</body></html>"""
+
+SINA_HISTORY_DATES = [
+    "2026-12-18",
+    "2026-12-17",
+    "2026-12-16",
+    "2026-12-15",
+    "2026-12-14",
+    "2026-12-12",
+    "2026-12-11",
+    "2026-12-10",
+    "2026-12-09",
+    "2026-12-08",
+    "2026-12-07",
+    "2026-12-05",
+    "2026-12-04",
+    "2026-12-03",
+    "2026-12-02",
+    "2026-12-01",
+]
+
+
+def make_history_records(
+    start: date,
+    count: int,
+    *,
+    base: str = "4.1000",
+    step: str = "0.0013",
+    include_weekends: bool = True,
+) -> list[HistoryRecord]:
+    records: list[HistoryRecord] = []
+    current = start
+    buy = Decimal(base)
+    for index in range(count):
+        while not include_weekends and current.weekday() >= 5:
+            current += timedelta(days=1)
+        if index % 3 == 2:
+            buy = buy - Decimal(step) * 2
+        else:
+            buy = buy + Decimal(step)
+        sell = buy + Decimal("0.0320")
+        records.append(
+            HistoryRecord(
+                date=current.isoformat(),
+                spot_buy=buy,
+                cash_buy=buy,
+                spot_sell=sell,
+                central_parity=sell,
+                middle=sell,
+            )
+        )
+        current += timedelta(days=1)
+    return records
+
+
+def sample_history_records_jpy() -> list[HistoryRecord]:
+    records: list[HistoryRecord] = []
+    for index, date_text in enumerate(SINA_HISTORY_DATES):
+        buy = (Decimal("4.1400") - Decimal(index) * Decimal("0.0012")).quantize(
+            Decimal("0.0001")
+        )
+        sell = buy + Decimal("0.0320")
+        records.append(
+            HistoryRecord(
+                date=date_text,
+                spot_buy=buy,
+                cash_buy=buy,
+                spot_sell=sell,
+                central_parity=sell,
+                middle=sell,
+            )
+        )
+    return records
+
+
+def build_sina_history_html(rows: list[HistoryRecord]) -> str:
+    row_html = []
+    for record in rows:
+        cells = [
+            record.date,
+            str(record.spot_buy) if record.spot_buy is not None else "--",
+            str(record.cash_buy) if record.cash_buy is not None else "--",
+            str(record.spot_sell) if record.spot_sell is not None else "--",
+            str(record.central_parity)
+            if record.central_parity is not None
+            else "--",
+            str(record.middle) if record.middle is not None else "--",
+        ]
+        row_html.append(
+            "<tr>"
+            + "".join(f"<td class='c'>{cell}</td>" for cell in cells)
+            + "</tr>"
+        )
+    return (
+        "<html><body><table class=\"list_table\">"
+        "<tr class=\"head\"><td>日期</td><td>中行汇买价(元)</td>"
+        "<td>中行钞买价(元)</td><td>中行钞卖价/汇卖价</td>"
+        "<td>央行中间价</td><td>中行折算价</td></tr>"
+        + "".join(row_html)
+        + "</table></body></html>"
+    )
+
+
+class FakeHistorySource:
+    def __init__(
+        self,
+        rows: list[HistoryRecord] | None = None,
+        *,
+        rows_by_money_code: dict[str, list[HistoryRecord]] | None = None,
+        delay: float = 0.0,
+    ) -> None:
+        self.rows = list(rows or [])
+        self.rows_by_money_code = dict(rows_by_money_code or {})
+        self.calls: list[str] = []
+        self.fail = False
+        self.delay = delay
+
+    async def __call__(self, url: str) -> bytes:
+        self.calls.append(url)
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if self.fail:
+            raise RuntimeError("network down")
+        query = parse_qs(urlparse(url).query)
+        money_code = query.get("money_code", [""])[0]
+        start = query.get("startdate", [""])[0]
+        end = query.get("enddate", [""])[0]
+        page = int(query.get("page", ["1"])[0])
+        source_rows = self.rows_by_money_code.get(money_code, self.rows)
+        filtered = sorted(
+            (
+                record
+                for record in source_rows
+                if start <= record.date <= end
+            ),
+            key=lambda item: item.date,
+            reverse=True,
+        )
+        page_rows = filtered[(page - 1) * 50 : page * 50]
+        return build_sina_history_html(page_rows).encode("gbk")
+
+
 # ---------------------------------------------------------------------------
 # 测试替身
 # ---------------------------------------------------------------------------
@@ -203,10 +422,24 @@ class FakeSource:
 
 
 class FakeResult:
-    def __init__(self, text: str) -> None:
+    def __init__(
+        self,
+        text: str = "",
+        *,
+        kind: str = "plain",
+        image_path: str = "",
+        chain: list[Any] | None = None,
+    ) -> None:
         self.text = text
+        self.kind = kind
+        self.image_path = image_path
+        self.chain = list(chain or [])
 
     def get_plain_text(self) -> str:
+        if self.kind == "chain":
+            return "".join(
+                getattr(part, "text", "") for part in self.chain if hasattr(part, "text")
+            )
         return self.text
 
 
@@ -232,7 +465,18 @@ class FakeEvent:
         return self.message_str
 
     def plain_result(self, text: str) -> FakeResult:
-        result = FakeResult(text)
+        result = FakeResult(text, kind="plain")
+        self.results.append(result)
+        return result
+
+    def image_result(self, url_or_path: str) -> FakeResult:
+        result = FakeResult("", kind="image", image_path=str(url_or_path))
+        self.results.append(result)
+        return result
+
+    def chain_result(self, chain: list[Any]) -> FakeResult:
+        result = FakeResult("", kind="chain", chain=list(chain))
+        result.text = result.get_plain_text()
         self.results.append(result)
         return result
 
@@ -914,17 +1158,61 @@ class CacheTest(unittest.IsolatedAsyncioTestCase):
 
 
 class PluginTestBase(unittest.IsolatedAsyncioTestCase):
-    def build_plugin(self, config: dict[str, Any] | None = None):
+    def build_plugin(
+        self,
+        config: dict[str, Any] | None = None,
+        *,
+        text_mode: bool = True,
+        data_dir: Path | None = None,
+        history_fetcher: Any = None,
+        history_today: date | None = None,
+        history_clock: FakeClock | None = None,
+        history_cache_path: Path | None = None,
+        clock: FakeClock | None = None,
+    ):
+        merged: dict[str, Any] = dict(config or {})
+        if text_mode:
+            raw_group = merged.get("data_and_display")
+            data_group = dict(raw_group) if isinstance(raw_group, dict) else {}
+            data_group.setdefault("spot_output_mode", "仅文字")
+            data_group.setdefault("history_output_mode", "仅文字")
+            merged["data_and_display"] = data_group
+        data_path = data_dir or (TEST_DATA_ROOT / uuid.uuid4().hex)
         source = FakeSource()
-        clock = FakeClock()
-        plugin = plugin_main.Main(context=None, config=config or {})
+        fake_clock = clock or FakeClock()
+        plugin = plugin_main.Main(
+            context=None,
+            config=merged,
+            data_dir=data_path,
+        )
         plugin._client = BocFxClient(
             fetcher=source,
-            clock=clock,
+            clock=fake_clock,
             timeout=1,
             cache_ttl=60,
         )
-        return plugin, source, clock
+        if history_fetcher is not None:
+            cache_path = history_cache_path or (data_path / "history_cache.json")
+            plugin._history = HistoryClient(
+                fetcher=history_fetcher,
+                cache_path=cache_path,
+                clock=history_clock or fake_clock,
+                today_provider=(lambda: history_today) if history_today else None,
+                enable_cache=True,
+            )
+        return plugin, source, fake_clock
+
+    async def run_command_result(
+        self,
+        plugin,
+        text: str,
+        *,
+        sender_id: str = "user-a",
+        admin: bool = False,
+    ) -> FakeResult:
+        event = FakeEvent(text, sender_id=sender_id, admin=admin)
+        result = await plugin.fx(event)
+        return result
 
     async def run_command(
         self,
@@ -934,8 +1222,9 @@ class PluginTestBase(unittest.IsolatedAsyncioTestCase):
         sender_id: str = "user-a",
         admin: bool = False,
     ) -> str:
-        event = FakeEvent(text, sender_id=sender_id, admin=admin)
-        result = await plugin.fx(event)
+        result = await self.run_command_result(
+            plugin, text, sender_id=sender_id, admin=admin
+        )
         return result.get_plain_text()
 
 
@@ -1406,19 +1695,35 @@ class PluginLlmToolTest(PluginTestBase):
 
 ADMIN_WHITELIST_ID = "plugin-admin-a"
 NATIVE_ADMIN_ID = "astrbot-admin-1"
+ALL_COMMAND_SWITCHES = (
+    "overview",
+    "single",
+    "multi",
+    "convert",
+    "list",
+    "help",
+    "history",
+)
+
+
+def _command_config(**switches: bool) -> dict[str, Any]:
+    command_switches = {name: True for name in ALL_COMMAND_SWITCHES}
+    command_switches.update(switches)
+    return {"command_switches": command_switches}
+
 
 SWITCH_COMMAND_CASES = {
-    "allow_cmd_overview": ["/fx", "fx", "/fx   "],
-    "allow_cmd_single": ["/fx 日汇", "fx 日元", "fx USD"],
-    "allow_cmd_multi": ["/fx 日汇 美汇", "fx 美元 欧元"],
-    "allow_cmd_convert": [
+    "overview": ["/fx", "fx", "/fx   "],
+    "single": ["/fx 日汇", "fx 日元", "fx USD"],
+    "multi": ["/fx 日汇 美汇", "fx 美元 欧元"],
+    "convert": [
         "/fx 10000 日汇",
         "/fx 500 人民币 日汇",
         "/fx 100 usd jpy",
         "fx 日汇 10000",
     ],
-    "allow_cmd_list": ["/fx list", "/fx 列表", "fx ls"],
-    "allow_cmd_help": [
+    "list": ["/fx list", "/fx 列表", "fx ls"],
+    "help": [
         "/fx help",
         "/fx 帮助",
         "fx -h",
@@ -1428,42 +1733,42 @@ SWITCH_COMMAND_CASES = {
 }
 
 SWITCH_OTHER_COMMANDS = {
-    "allow_cmd_overview": [
+    "overview": [
         ("fx 日汇", "中国银行外汇牌价 · 日元 (JPY)"),
         ("fx 日汇 美汇", "多币种速览"),
         ("fx 10000 日汇", "415.03 人民币 (CNY)"),
         ("fx list", "共 45 种"),
         ("fx help", "/fx 10000 日汇"),
     ],
-    "allow_cmd_single": [
+    "single": [
         ("fx", "常用币种速览"),
         ("fx 日汇 美汇", "多币种速览"),
         ("fx 10000 日汇", "415.03 人民币 (CNY)"),
         ("fx list", "共 45 种"),
         ("fx help", "/fx 10000 日汇"),
     ],
-    "allow_cmd_multi": [
+    "multi": [
         ("fx", "常用币种速览"),
         ("fx 日汇", "中国银行外汇牌价 · 日元 (JPY)"),
         ("fx 10000 日汇", "415.03 人民币 (CNY)"),
         ("fx list", "共 45 种"),
         ("fx help", "/fx 10000 日汇"),
     ],
-    "allow_cmd_convert": [
+    "convert": [
         ("fx", "常用币种速览"),
         ("fx 日汇", "中国银行外汇牌价 · 日元 (JPY)"),
         ("fx 日汇 美汇", "多币种速览"),
         ("fx list", "共 45 种"),
         ("fx help", "/fx 日汇"),
     ],
-    "allow_cmd_list": [
+    "list": [
         ("fx", "常用币种速览"),
         ("fx 日汇", "中国银行外汇牌价 · 日元 (JPY)"),
         ("fx 日汇 美汇", "多币种速览"),
         ("fx 10000 日汇", "415.03 人民币 (CNY)"),
         ("fx help", "/fx 10000 日汇"),
     ],
-    "allow_cmd_help": [
+    "help": [
         ("fx", "常用币种速览"),
         ("fx 日汇", "中国银行外汇牌价 · 日元 (JPY)"),
         ("fx 日汇 美汇", "多币种速览"),
@@ -1473,12 +1778,12 @@ SWITCH_OTHER_COMMANDS = {
 }
 
 SWITCH_ADMIN_CASES = {
-    "allow_cmd_overview": ("/fx", "常用币种速览", 1),
-    "allow_cmd_single": ("/fx 日汇", "中国银行外汇牌价 · 日元 (JPY)", 1),
-    "allow_cmd_multi": ("/fx 日汇 美汇", "多币种速览", 1),
-    "allow_cmd_convert": ("/fx 10000 日汇", "415.03 人民币 (CNY)", 1),
-    "allow_cmd_list": ("/fx list", "共 45 种", 0),
-    "allow_cmd_help": ("/fx help", None, 0),
+    "overview": ("/fx", "常用币种速览", 1),
+    "single": ("/fx 日汇", "中国银行外汇牌价 · 日元 (JPY)", 1),
+    "multi": ("/fx 日汇 美汇", "多币种速览", 1),
+    "convert": ("/fx 10000 日汇", "415.03 人民币 (CNY)", 1),
+    "list": ("/fx list", "共 45 种", 0),
+    "help": ("/fx help", None, 0),
 }
 
 
@@ -1487,13 +1792,15 @@ class PluginFineGrainedSwitchTest(PluginTestBase):
         for key, texts in SWITCH_COMMAND_CASES.items():
             for text in texts:
                 with self.subTest(switch=key, text=text):
-                    plugin, source, _ = self.build_plugin({key: False})
+                    plugin, source, _ = self.build_plugin(
+                        _command_config(**{key: False})
+                    )
                     reply = await self.run_command(plugin, text)
                     self.assertIn("权限不足", reply)
                     self.assertIn("普通用户", reply)
                     self.assertIn("仅插件管理员可用", reply)
                     self.assertEqual(source.calls, 0)
-                    if key == "allow_cmd_help":
+                    if key == "help":
                         self.assertNotIn("发送 /fx help", reply)
                     else:
                         self.assertIn("发送 /fx help 查看当前可用的用法。", reply)
@@ -1502,11 +1809,11 @@ class PluginFineGrainedSwitchTest(PluginTestBase):
         for key, cases in SWITCH_OTHER_COMMANDS.items():
             for text, needle in cases:
                 with self.subTest(switch=key, text=text):
-                    plugin, _, _ = self.build_plugin({key: False})
+                    plugin, _, _ = self.build_plugin(_command_config(**{key: False}))
                     reply = await self.run_command(plugin, text)
                     self.assertNotIn("权限不足", reply)
                     self.assertIn(needle, reply)
-                    if key == "allow_cmd_help" and text == "fx list":
+                    if key == "help" and text == "fx list":
                         self.assertNotIn("/fx help", reply)
 
     async def test_admin_roles_bypass_all_switches(self) -> None:
@@ -1517,9 +1824,11 @@ class PluginFineGrainedSwitchTest(PluginTestBase):
         for key, (text, needle, expected_calls) in SWITCH_ADMIN_CASES.items():
             for role, sender_id, admin in roles:
                 with self.subTest(switch=key, role=role):
-                    plugin, source, _ = self.build_plugin(
-                        {key: False, "plugin_admin_ids": [ADMIN_WHITELIST_ID]}
-                    )
+                    config = _command_config(**{key: False})
+                    config["basic"] = {
+                        "plugin_admin_ids": [ADMIN_WHITELIST_ID]
+                    }
+                    plugin, source, _ = self.build_plugin(config)
                     reply = await self.run_command(
                         plugin, text, sender_id=sender_id, admin=admin
                     )
@@ -1530,9 +1839,9 @@ class PluginFineGrainedSwitchTest(PluginTestBase):
                         self.assertIn(needle, reply)
                     self.assertEqual(source.calls, expected_calls)
 
-    async def test_allow_cmd_help_false_removes_help_guidance(self) -> None:
+    async def test_help_switch_off_removes_help_guidance(self) -> None:
         plugin, source, _ = self.build_plugin(
-            {"allow_cmd_single": False, "allow_cmd_help": False}
+            _command_config(single=False, help=False)
         )
         reply = await self.run_command(plugin, "fx 日汇")
         self.assertIn("权限不足", reply)
@@ -1541,13 +1850,13 @@ class PluginFineGrainedSwitchTest(PluginTestBase):
         self.assertEqual(source.calls, 0)
 
         plugin, source, _ = self.build_plugin(
-            {"allow_cmd_single": False, "allow_cmd_help": True}
+            _command_config(single=False, help=True)
         )
         reply = await self.run_command(plugin, "fx 日汇")
         self.assertIn("发送 /fx help 查看当前可用的用法。", reply)
         self.assertEqual(source.calls, 0)
 
-        plugin, source, _ = self.build_plugin({"allow_cmd_help": False})
+        plugin, source, _ = self.build_plugin(_command_config(help=False))
         invalid_currency = await self.run_command(plugin, "fx 10000")
         self.assertIn("请指定要换算的币种", invalid_currency)
         self.assertNotIn("/fx help", invalid_currency)
@@ -1556,7 +1865,7 @@ class PluginFineGrainedSwitchTest(PluginTestBase):
         self.assertNotIn("/fx help", invalid_token)
         self.assertEqual(source.calls, 0)
 
-        plugin, source, _ = self.build_plugin({"allow_cmd_help": False})
+        plugin, source, _ = self.build_plugin(_command_config(help=False))
         unknown = await self.run_command(plugin, "fx 火星币")
         self.assertIn("无法识别的币种：火星币", unknown)
         self.assertIn("/fx list", unknown)
@@ -1564,7 +1873,7 @@ class PluginFineGrainedSwitchTest(PluginTestBase):
         self.assertEqual(source.calls, 1)
 
         plugin, source, _ = self.build_plugin(
-            {"allow_cmd_help": False, "allow_cmd_list": False}
+            _command_config(help=False, list=False)
         )
         unknown = await self.run_command(plugin, "fx 火星币")
         self.assertIn("无法识别的币种：火星币", unknown)
@@ -1573,7 +1882,7 @@ class PluginFineGrainedSwitchTest(PluginTestBase):
         self.assertEqual(source.calls, 1)
 
         plugin, source, _ = self.build_plugin(
-            {"allow_cmd_help": False, "allow_cmd_list": False}
+            _command_config(help=False, list=False)
         )
         denied_list = await self.run_command(plugin, "fx list")
         self.assertIn("权限不足", denied_list)
@@ -1581,11 +1890,7 @@ class PluginFineGrainedSwitchTest(PluginTestBase):
         self.assertEqual(source.calls, 0)
 
         plugin, source, _ = self.build_plugin(
-            {
-                "allow_cmd_help": False,
-                "allow_cmd_list": False,
-                "allow_cmd_convert": False,
-            }
+            _command_config(help=False, list=False, convert=False)
         )
         cny = await self.run_command(plugin, "fx 人民币")
         self.assertIn("人民币（CNY）无需查询中行外汇牌价", cny)
@@ -1594,15 +1899,15 @@ class PluginFineGrainedSwitchTest(PluginTestBase):
         self.assertEqual(source.calls, 1)
 
     async def test_dynamic_help_for_normal_users(self) -> None:
-        single_only = {
-            "allow_cmd_overview": False,
-            "allow_cmd_single": True,
-            "allow_cmd_multi": False,
-            "allow_cmd_convert": False,
-            "allow_cmd_list": False,
-            "allow_cmd_help": True,
-            "plugin_admin_ids": [ADMIN_WHITELIST_ID],
-        }
+        single_only = _command_config(
+            overview=False,
+            single=True,
+            multi=False,
+            convert=False,
+            list=False,
+            help=True,
+        )
+        single_only["basic"] = {"plugin_admin_ids": [ADMIN_WHITELIST_ID]}
         plugin, source, _ = self.build_plugin(single_only)
         reply = await self.run_command(plugin, "fx help")
         self.assertNotEqual(reply, plugin_main.HELP_TEXT)
@@ -1654,45 +1959,49 @@ class PluginFineGrainedSwitchTest(PluginTestBase):
         combinations = [
             (
                 "overview",
-                {
-                    "allow_cmd_single": False,
-                    "allow_cmd_multi": False,
-                    "allow_cmd_convert": False,
-                    "allow_cmd_list": False,
-                },
+                _command_config(
+                    single=False,
+                    multi=False,
+                    convert=False,
+                    list=False,
+                    history=False,
+                ),
                 ["常用币种速览"],
                 ["查看单个币种牌价", "多币种", "金额换算", "/fx list", "日汇=日元"],
             ),
             (
                 "multi",
-                {
-                    "allow_cmd_overview": False,
-                    "allow_cmd_single": False,
-                    "allow_cmd_convert": False,
-                    "allow_cmd_list": False,
-                },
+                _command_config(
+                    overview=False,
+                    single=False,
+                    convert=False,
+                    list=False,
+                    history=False,
+                ),
                 ["/fx 日汇 美汇", "查看多个币种", "日汇=日元"],
                 ["常用币种速览", "查看单个币种牌价", "金额换算", "/fx list"],
             ),
             (
                 "convert",
-                {
-                    "allow_cmd_overview": False,
-                    "allow_cmd_single": False,
-                    "allow_cmd_multi": False,
-                    "allow_cmd_list": False,
-                },
+                _command_config(
+                    overview=False,
+                    single=False,
+                    multi=False,
+                    list=False,
+                    history=False,
+                ),
                 ["金额换算", "/fx 10000 日汇", "/fx 500 人民币 日汇", "日汇=日元"],
                 ["常用币种速览", "多币种", "查看单个币种牌价", "/fx list"],
             ),
             (
                 "list",
-                {
-                    "allow_cmd_overview": False,
-                    "allow_cmd_single": False,
-                    "allow_cmd_multi": False,
-                    "allow_cmd_convert": False,
-                },
+                _command_config(
+                    overview=False,
+                    single=False,
+                    multi=False,
+                    convert=False,
+                    history=False,
+                ),
                 ["/fx list", "查看当前可查询的币种"],
                 [
                     "常用币种速览",
@@ -1714,15 +2023,16 @@ class PluginFineGrainedSwitchTest(PluginTestBase):
                 self.assertEqual(combo_source.calls, 0)
 
     async def test_all_non_help_switches_off_friendly_help(self) -> None:
-        config = {
-            "allow_cmd_overview": False,
-            "allow_cmd_single": False,
-            "allow_cmd_multi": False,
-            "allow_cmd_convert": False,
-            "allow_cmd_list": False,
-            "allow_cmd_help": True,
-            "plugin_admin_ids": [ADMIN_WHITELIST_ID],
-        }
+        config = _command_config(
+            overview=False,
+            single=False,
+            multi=False,
+            convert=False,
+            list=False,
+            help=True,
+            history=False,
+        )
+        config["basic"] = {"plugin_admin_ids": [ADMIN_WHITELIST_ID]}
         plugin, source, _ = self.build_plugin(config)
         reply = await self.run_command(plugin, "fx help")
         self.assertIn("暂无可用的查询指令", reply)
@@ -1756,58 +2066,16 @@ class PluginFineGrainedSwitchTest(PluginTestBase):
                 )
                 self.assertEqual(admin_reply, plugin_main.HELP_TEXT)
 
-    async def test_allow_llm_tool_switch(self) -> None:
-        config = {"allow_llm_tool": False, "plugin_admin_ids": [ADMIN_WHITELIST_ID]}
-        plugin, source, _ = self.build_plugin(config)
-        func_tool = FakeFuncTool()
-        req = FakeProviderRequest(func_tool=func_tool, system_prompt="BASE")
-        await plugin.on_llm_request_guard(FakeEvent("hi", sender_id="user-a"), req)
-        self.assertEqual(func_tool.removed, ["query_boc_fx"])
-        self.assertEqual(req.system_prompt, "BASE")
-
-        denied = await plugin.query_boc_fx(
-            FakeEvent("hi", sender_id="user-a"), currencies="日汇"
-        )
-        self.assertEqual(
-            denied,
-            "权限不足：当前未向普通用户开放外汇牌价查询工具，仅插件管理员可用。",
-        )
-        denied_default = await plugin.query_boc_fx(
-            FakeEvent("hi", sender_id="user-a")
-        )
-        self.assertIn("权限不足", denied_default)
-        self.assertIn("仅插件管理员可用", denied_default)
-        self.assertEqual(source.calls, 0)
-
-        for role, sender_id, admin in (
-            ("native", NATIVE_ADMIN_ID, True),
-            ("whitelist", ADMIN_WHITELIST_ID, False),
-        ):
-            with self.subTest(role=role):
-                admin_plugin, admin_source, _ = self.build_plugin(config)
-                func_tool_admin = FakeFuncTool()
-                req_admin = FakeProviderRequest(func_tool=func_tool_admin)
-                await admin_plugin.on_llm_request_guard(
-                    FakeEvent("hi", sender_id=sender_id, admin=admin), req_admin
-                )
-                self.assertEqual(func_tool_admin.removed, [])
-                allowed = await admin_plugin.query_boc_fx(
-                    FakeEvent("hi", sender_id=sender_id, admin=admin),
-                    currencies="日汇",
-                )
-                self.assertIn("中国银行外汇牌价 · 日元 (JPY)", allowed)
-                self.assertEqual(admin_source.calls, 1)
-
     async def test_command_switches_do_not_block_llm_tool(self) -> None:
-        config = {
-            "allow_cmd_overview": False,
-            "allow_cmd_single": False,
-            "allow_cmd_multi": False,
-            "allow_cmd_convert": False,
-            "allow_cmd_list": False,
-            "allow_cmd_help": False,
-            "allow_llm_tool": True,
-        }
+        config = _command_config(
+            overview=False,
+            single=False,
+            multi=False,
+            convert=False,
+            list=False,
+            help=False,
+            history=False,
+        )
         plugin, source, _ = self.build_plugin(config)
         func_tool = FakeFuncTool()
         req = FakeProviderRequest(func_tool=func_tool)
@@ -1818,7 +2086,12 @@ class PluginFineGrainedSwitchTest(PluginTestBase):
         self.assertEqual(source.calls, 1)
 
     async def test_enabled_switch_blocks_plugin_admins(self) -> None:
-        config = {"enabled": False, "plugin_admin_ids": [ADMIN_WHITELIST_ID]}
+        config = {
+            "basic": {
+                "enabled": False,
+                "plugin_admin_ids": [ADMIN_WHITELIST_ID],
+            }
+        }
         for role, sender_id, admin in (
             ("native", NATIVE_ADMIN_ID, True),
             ("whitelist", ADMIN_WHITELIST_ID, False),
@@ -1848,6 +2121,1319 @@ class PluginFineGrainedSwitchTest(PluginTestBase):
                 )
                 self.assertIn("插件未启用", reply)
                 self.assertEqual(source.calls, 0)
+
+
+# ---------------------------------------------------------------------------
+# 配置分组解析与旧版兜底
+# ---------------------------------------------------------------------------
+
+
+class ConfigGroupResolutionTest(PluginTestBase):
+    async def test_nested_groups_are_read(self) -> None:
+        config = {
+            "basic": {
+                "enabled": True,
+                "admin_only": True,
+                "plugin_admin_ids": [ADMIN_WHITELIST_ID],
+            },
+            "command_switches": {
+                "overview": True,
+                "single": False,
+                "multi": True,
+                "convert": False,
+                "list": False,
+                "help": True,
+            },
+            "data_and_display": {
+                "currency_scope": "仅常用币种列表",
+                "default_currencies": ["JPY", "USD", "TWD"],
+                "include_cash_and_middle": True,
+                "fallback_to_cash_when_no_spot": False,
+            },
+            "network_and_cache": {
+                "cache_ttl_seconds": 0,
+                "request_timeout_seconds": 15,
+            },
+        }
+        plugin, source, _ = self.build_plugin(config)
+        self.assertTrue(plugin._is_enabled())
+        self.assertTrue(plugin._admin_only())
+        self.assertEqual(plugin._plugin_admin_ids(), {ADMIN_WHITELIST_ID})
+        self.assertTrue(plugin._allow_switch("overview"))
+        self.assertFalse(plugin._allow_switch("single"))
+        self.assertTrue(plugin._allow_switch("multi"))
+        self.assertFalse(plugin._allow_switch("convert"))
+        self.assertFalse(plugin._allow_switch("list"))
+        self.assertTrue(plugin._allow_switch("help"))
+        self.assertEqual(plugin._default_currency_codes(), ["JPY", "USD", "TWD"])
+        self.assertEqual(plugin._scope_codes(), ["JPY", "USD", "TWD"])
+        self.assertTrue(plugin._include_cash_and_middle())
+        self.assertFalse(plugin._fallback_to_cash())
+        self.assertEqual(plugin._cache_ttl(), 0)
+        self.assertEqual(plugin._request_timeout(), 15)
+
+        denied = await self.run_command(plugin, "fx")
+        self.assertEqual(denied, "权限不足：当前仅限插件管理员使用 /fx。")
+        self.assertEqual(source.calls, 0)
+
+        admin_overview = await self.run_command(
+            plugin, "fx", sender_id=ADMIN_WHITELIST_ID
+        )
+        self.assertIn("常用币种速览", admin_overview)
+        self.assertIn(
+            "日元 (JPY)：买入 4.1503 ｜ 卖出 4.1823 ｜ 现钞买入 4.0233",
+            admin_overview,
+        )
+        self.assertIn("美元 (USD)", admin_overview)
+        self.assertIn("新台币 (TWD)：暂无现汇牌价", admin_overview)
+        self.assertNotIn("欧元 (EUR)", admin_overview)
+        self.assertEqual(source.calls, 1)
+        self.assertEqual(plugin._client.cache_ttl, 0.0)
+        self.assertEqual(plugin._client.timeout, 15.0)
+
+        admin_overview_again = await self.run_command(
+            plugin, "fx", sender_id=ADMIN_WHITELIST_ID
+        )
+        self.assertIn("常用币种速览", admin_overview_again)
+        self.assertEqual(source.calls, 2)
+
+        listing = await self.run_command(
+            plugin, "fx list", sender_id=ADMIN_WHITELIST_ID
+        )
+        self.assertIn("当前可查询币种（仅常用币种，共 3 种）", listing)
+        self.assertIn("新台币 (TWD)", listing)
+
+        scope_blocked = await self.run_command(
+            plugin, "fx 英镑", sender_id=ADMIN_WHITELIST_ID
+        )
+        self.assertIn("不在当前可查询范围内", scope_blocked)
+
+        twd_detail = await self.run_command(
+            plugin, "fx 新台币", sender_id=ADMIN_WHITELIST_ID
+        )
+        self.assertIn("中行暂无该币种现汇牌价", twd_detail)
+        self.assertNotIn("现钞买入价（外币换人民币）", twd_detail)
+
+    async def test_new_group_values_override_legacy_flat_keys(self) -> None:
+        config = {
+            "basic": {
+                "enabled": True,
+                "admin_only": False,
+                "plugin_admin_ids": ["new-admin"],
+            },
+            "command_switches": {
+                "overview": True,
+                "single": False,
+                "multi": True,
+                "convert": True,
+                "list": True,
+                "help": False,
+            },
+            "data_and_display": {
+                "currency_scope": "全部 45 币种",
+                "default_currencies": ["JPY"],
+                "include_cash_and_middle": True,
+                "fallback_to_cash_when_no_spot": False,
+            },
+            "network_and_cache": {
+                "cache_ttl_seconds": 0,
+                "request_timeout_seconds": 20,
+            },
+            "enabled": False,
+            "admin_only": True,
+            "plugin_admin_ids": ["old-admin"],
+            "allow_cmd_overview": False,
+            "allow_cmd_single": True,
+            "allow_cmd_multi": False,
+            "allow_cmd_convert": False,
+            "allow_cmd_list": False,
+            "allow_cmd_help": True,
+            "currency_scope": "仅常用币种列表",
+            "default_currencies": ["USD"],
+            "include_cash_and_middle": False,
+            "fallback_to_cash_when_no_spot": True,
+            "cache_ttl_seconds": 99,
+            "request_timeout_seconds": 99,
+        }
+        plugin, source, _ = self.build_plugin(config)
+        self.assertTrue(plugin._is_enabled())
+        self.assertFalse(plugin._admin_only())
+        self.assertEqual(plugin._plugin_admin_ids(), {"new-admin"})
+        self.assertTrue(plugin._allow_switch("overview"))
+        self.assertFalse(plugin._allow_switch("single"))
+        self.assertTrue(plugin._allow_switch("multi"))
+        self.assertTrue(plugin._allow_switch("convert"))
+        self.assertTrue(plugin._allow_switch("list"))
+        self.assertFalse(plugin._allow_switch("help"))
+        self.assertIsNone(plugin._scope_codes())
+        self.assertEqual(plugin._default_currency_codes(), ["JPY"])
+        self.assertTrue(plugin._include_cash_and_middle())
+        self.assertFalse(plugin._fallback_to_cash())
+        self.assertEqual(plugin._cache_ttl(), 0)
+        self.assertEqual(plugin._request_timeout(), 20)
+
+        old_admin = await self.run_command(plugin, "fx 日汇", sender_id="old-admin")
+        self.assertIn("权限不足", old_admin)
+        self.assertNotIn("发送 /fx help", old_admin)
+        self.assertEqual(source.calls, 0)
+
+        new_admin_help = await self.run_command(
+            plugin, "fx help", sender_id="new-admin"
+        )
+        self.assertEqual(new_admin_help, plugin_main.HELP_TEXT)
+        self.assertEqual(source.calls, 0)
+
+        blocked = await self.run_command(plugin, "fx 日汇")
+        self.assertIn("权限不足", blocked)
+        self.assertIn("仅插件管理员可用", blocked)
+        self.assertNotIn("发送 /fx help", blocked)
+        self.assertEqual(source.calls, 0)
+
+        overview = await self.run_command(plugin, "fx")
+        self.assertIn("常用币种速览", overview)
+        self.assertIn("日元 (JPY)：买入 4.1503", overview)
+        self.assertIn("现钞买入 4.0233", overview)
+        self.assertNotIn("美元 (USD)", overview)
+        self.assertEqual(source.calls, 1)
+
+        multi = await self.run_command(plugin, "fx 日汇 美汇")
+        self.assertIn("多币种速览", multi)
+        convert = await self.run_command(plugin, "fx 10000 日汇")
+        self.assertIn("415.03 人民币 (CNY)", convert)
+        listing = await self.run_command(plugin, "fx list")
+        self.assertIn("共 45 种", listing)
+
+        denied_help = await self.run_command(plugin, "fx help")
+        self.assertIn("权限不足", denied_help)
+        self.assertNotIn("发送 /fx help", denied_help)
+
+    async def test_new_group_false_overrides_legacy_true(self) -> None:
+        plugin, source, _ = self.build_plugin(
+            {
+                "basic": {"enabled": False},
+                "enabled": True,
+                "command_switches": {"overview": True},
+                "allow_cmd_overview": True,
+            }
+        )
+        self.assertFalse(plugin._is_enabled())
+        reply = await self.run_command(plugin, "/fx", admin=True)
+        self.assertIn("插件未启用", reply)
+        self.assertEqual(source.calls, 0)
+
+        plugin, source, _ = self.build_plugin(
+            {
+                "basic": {
+                    "admin_only": True,
+                    "plugin_admin_ids": ["new-admin"],
+                },
+                "admin_only": False,
+                "plugin_admin_ids": ["old-admin"],
+                "command_switches": {"overview": True},
+            }
+        )
+        self.assertTrue(plugin._admin_only())
+        self.assertEqual(plugin._plugin_admin_ids(), {"new-admin"})
+        denied = await self.run_command(plugin, "fx", sender_id="old-admin")
+        self.assertEqual(denied, "权限不足：当前仅限插件管理员使用 /fx。")
+        self.assertEqual(source.calls, 0)
+        allowed = await self.run_command(plugin, "fx", sender_id="new-admin")
+        self.assertIn("常用币种速览", allowed)
+        self.assertEqual(source.calls, 1)
+
+    async def test_legacy_flat_config_fallback_when_groups_missing(self) -> None:
+        legacy = {
+            "enabled": True,
+            "admin_only": True,
+            "plugin_admin_ids": [ADMIN_WHITELIST_ID],
+            "allow_cmd_overview": False,
+            "allow_cmd_single": False,
+            "allow_cmd_multi": False,
+            "allow_cmd_convert": False,
+            "allow_cmd_list": False,
+            "allow_cmd_help": True,
+            "currency_scope": "仅常用币种列表",
+            "default_currencies": ["JPY", "USD"],
+            "include_cash_and_middle": True,
+            "fallback_to_cash_when_no_spot": False,
+            "cache_ttl_seconds": 0,
+            "request_timeout_seconds": 15,
+        }
+        plugin, source, _ = self.build_plugin(legacy)
+        self.assertTrue(plugin._is_enabled())
+        self.assertTrue(plugin._admin_only())
+        self.assertEqual(plugin._plugin_admin_ids(), {ADMIN_WHITELIST_ID})
+        self.assertFalse(plugin._allow_switch("overview"))
+        self.assertFalse(plugin._allow_switch("single"))
+        self.assertFalse(plugin._allow_switch("multi"))
+        self.assertFalse(plugin._allow_switch("convert"))
+        self.assertFalse(plugin._allow_switch("list"))
+        self.assertTrue(plugin._allow_switch("help"))
+        self.assertEqual(plugin._scope_codes(), ["JPY", "USD"])
+        self.assertEqual(plugin._default_currency_codes(), ["JPY", "USD"])
+        self.assertTrue(plugin._include_cash_and_middle())
+        self.assertFalse(plugin._fallback_to_cash())
+        self.assertEqual(plugin._cache_ttl(), 0)
+        self.assertEqual(plugin._request_timeout(), 15)
+
+        denied = await self.run_command(plugin, "fx help")
+        self.assertEqual(denied, "权限不足：当前仅限插件管理员使用 /fx。")
+        self.assertEqual(source.calls, 0)
+
+        admin_help = await self.run_command(
+            plugin, "fx help", sender_id=ADMIN_WHITELIST_ID
+        )
+        self.assertEqual(admin_help, plugin_main.HELP_TEXT)
+
+        admin_list = await self.run_command(
+            plugin, "fx list", sender_id=ADMIN_WHITELIST_ID
+        )
+        self.assertIn("共 2 种", admin_list)
+        self.assertIn("日元 (JPY)", admin_list)
+        self.assertIn("美元 (USD)", admin_list)
+
+        admin_detail = await self.run_command(
+            plugin, "fx 日汇", sender_id=ADMIN_WHITELIST_ID
+        )
+        self.assertIn("现钞买入价（外币换人民币）：4.0233", admin_detail)
+        self.assertEqual(plugin._client.cache_ttl, 0.0)
+        self.assertEqual(plugin._client.timeout, 15.0)
+
+        calls = source.calls
+        await self.run_command(plugin, "fx 日汇", sender_id=ADMIN_WHITELIST_ID)
+        self.assertEqual(source.calls, calls + 1)
+
+    def test_partial_groups_fall_back_per_key(self) -> None:
+        config = {
+            "basic": {"enabled": False},
+            "command_switches": {"overview": False},
+            "allow_cmd_single": False,
+            "currency_scope": "仅常用币种列表",
+            "default_currencies": ["JPY"],
+        }
+        plugin, _, _ = self.build_plugin(config)
+        self.assertFalse(plugin._is_enabled())
+        self.assertFalse(plugin._allow_switch("overview"))
+        self.assertFalse(plugin._allow_switch("single"))
+        self.assertTrue(plugin._allow_switch("multi"))
+        self.assertEqual(plugin._scope_codes(), ["JPY"])
+        self.assertEqual(plugin._default_currency_codes(), ["JPY"])
+
+
+class AstrBotConfigSchemaTest(unittest.TestCase):
+    def test_real_astrbot_config_parses_nested_schema(self) -> None:
+        from astrbot.api import AstrBotConfig
+
+        schema = json.loads(
+            (ROOT / "_conf_schema.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            sum(len(node["items"]) for node in schema.values()),
+            21,
+        )
+        tmp_dir = Path(tempfile.gettempdir()) / (
+            "boc_fx_config_test_" + uuid.uuid4().hex
+        )
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            config_path = tmp_dir / "boc_fx_config.json"
+            config = AstrBotConfig(str(config_path), schema=schema)
+            self.assertTrue(config_path.exists())
+            self.assertEqual(
+                list(config.keys()),
+                [
+                    "basic",
+                    "command_switches",
+                    "data_and_display",
+                    "network_and_cache",
+                ],
+            )
+            self.assertEqual(
+                config["basic"],
+                {"enabled": True, "admin_only": False, "plugin_admin_ids": []},
+            )
+            self.assertEqual(
+                config["command_switches"],
+                {
+                    "overview": True,
+                    "single": True,
+                    "multi": True,
+                    "convert": True,
+                    "list": True,
+                    "help": True,
+                    "history": True,
+                },
+            )
+            self.assertEqual(
+                config["data_and_display"],
+                {
+                    "currency_scope": "全部 45 币种",
+                    "default_currencies": list(DEFAULT_CURRENCIES),
+                    "include_cash_and_middle": False,
+                    "fallback_to_cash_when_no_spot": True,
+                    "spot_output_mode": "仅图片",
+                    "history_output_mode": "仅图片",
+                    "history_max_text_rows": 30,
+                },
+            )
+            self.assertEqual(
+                config["network_and_cache"],
+                {
+                    "cache_ttl_seconds": 60,
+                    "request_timeout_seconds": 10,
+                    "history_max_days": 730,
+                    "enable_history_cache": True,
+                },
+            )
+
+            config["basic"]["plugin_admin_ids"] = [ADMIN_WHITELIST_ID]
+            config["command_switches"]["single"] = False
+            config["data_and_display"]["currency_scope"] = "仅常用币种列表"
+            config["data_and_display"]["default_currencies"] = ["JPY"]
+            config["data_and_display"]["spot_output_mode"] = "仅文字"
+            config["data_and_display"]["history_output_mode"] = "仅文字"
+            config["data_and_display"]["history_max_text_rows"] = 12
+            config["network_and_cache"]["cache_ttl_seconds"] = 0
+            config["network_and_cache"]["history_max_days"] = 365
+            config["network_and_cache"]["enable_history_cache"] = False
+            config.save_config()
+
+            reloaded = AstrBotConfig(str(config_path), schema=schema)
+            self.assertEqual(
+                reloaded["basic"]["plugin_admin_ids"], [ADMIN_WHITELIST_ID]
+            )
+            self.assertFalse(reloaded["command_switches"]["single"])
+            self.assertEqual(
+                reloaded["data_and_display"]["currency_scope"],
+                "仅常用币种列表",
+            )
+            self.assertEqual(
+                reloaded["data_and_display"]["default_currencies"], ["JPY"]
+            )
+            self.assertEqual(
+                reloaded["data_and_display"]["spot_output_mode"], "仅文字"
+            )
+            self.assertEqual(
+                reloaded["data_and_display"]["history_output_mode"], "仅文字"
+            )
+            self.assertEqual(
+                reloaded["data_and_display"]["history_max_text_rows"], 12
+            )
+            self.assertEqual(
+                reloaded["network_and_cache"]["cache_ttl_seconds"], 0
+            )
+            self.assertEqual(
+                reloaded["network_and_cache"]["history_max_days"], 365
+            )
+            self.assertFalse(reloaded["network_and_cache"]["enable_history_cache"])
+
+            plugin = plugin_main.Main(
+                context=None, config=reloaded, data_dir=tmp_dir / "data"
+            )
+            source = FakeSource()
+            plugin._client = BocFxClient(
+                fetcher=source,
+                clock=FakeClock(),
+                timeout=1,
+                cache_ttl=60,
+            )
+            denied = asyncio.run(plugin.fx(FakeEvent("fx 日汇")))
+            self.assertIn("权限不足", denied.get_plain_text())
+            self.assertEqual(source.calls, 0)
+
+            allowed = asyncio.run(
+                plugin.fx(
+                    FakeEvent("fx 日汇", sender_id=ADMIN_WHITELIST_ID)
+                )
+            )
+            self.assertIn(
+                "中国银行外汇牌价 · 日元 (JPY)", allowed.get_plain_text()
+            )
+            self.assertEqual(source.calls, 1)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# 历史牌价解析、缓存与格式化
+# ---------------------------------------------------------------------------
+
+
+class HistoryTimeParsingTest(unittest.TestCase):
+    TODAY = date(2026, 12, 18)
+
+    def test_supported_history_currencies_and_thb_mapping(self) -> None:
+        expected = {
+            "USD",
+            "GBP",
+            "EUR",
+            "MOP",
+            "THB",
+            "PHP",
+            "HKD",
+            "CHF",
+            "SGD",
+            "SEK",
+            "DKK",
+            "NOK",
+            "JPY",
+            "CAD",
+            "AUD",
+            "NZD",
+            "KRW",
+        }
+        self.assertEqual(len(HISTORY_SUPPORTED_CODES), 17)
+        self.assertEqual(set(HISTORY_SUPPORTED_CODES), expected)
+        self.assertTrue(is_supported_history_code("thb"))
+        self.assertTrue(is_supported_history_code("JPY"))
+        self.assertFalse(is_supported_history_code("RUB"))
+        self.assertFalse(is_supported_history_code("TWD"))
+        self.assertEqual(history_client.sina_money_code("THB"), "THP")
+        self.assertEqual(history_client.sina_money_code("thb"), "THP")
+        self.assertEqual(history_client.sina_money_code("jpy"), "JPY")
+        url = build_history_url("THB", "2026-12-01", "2026-12-18", 2)
+        self.assertIn("money_code=THP", url)
+        self.assertNotIn("money_code=THB", url)
+        self.assertIn("type=0", url)
+        self.assertIn("startdate=2026-12-01", url)
+        self.assertIn("enddate=2026-12-18", url)
+        self.assertIn("page=2", url)
+        message = unsupported_history_message("RUB")
+        self.assertIn("暂不支持该币种", message)
+        self.assertIn("卢布", message)
+
+    def test_range_span_tokens(self) -> None:
+        cases = {
+            "3d": (3, date(2026, 12, 15), "近 3 天"),
+            "7d": (7, date(2026, 12, 11), "近 7 天"),
+            "1w": (7, date(2026, 12, 11), "近 1 周"),
+            "4w": (28, date(2026, 11, 20), "近 4 周"),
+            "1m": (30, date(2026, 11, 18), "近 1 个月"),
+            "1y": (365, date(2025, 12, 18), "近 1 年"),
+            "2y": (730, date(2024, 12, 18), "近 2 年"),
+        }
+        for token, (span, start, label) in cases.items():
+            with self.subTest(token=token):
+                query = parse_history_time(token, today=self.TODAY)
+                self.assertEqual(query.kind, "range")
+                self.assertEqual(query.end_date, self.TODAY)
+                self.assertEqual(query.start_date, start)
+                self.assertEqual(query.span_days, span)
+                self.assertEqual(query.label, label)
+        self.assertEqual(
+            parse_history_time("2Y", today=self.TODAY).span_days,
+            730,
+        )
+        query_30m = parse_history_time("30m", today=self.TODAY, max_days=3650)
+        self.assertEqual(query_30m.start_date, date(2024, 6, 18))
+        self.assertEqual(query_30m.label, "近 30 个月")
+        self.assertEqual(query_30m.span_days, 900)
+        with self.assertRaises(HistoryError) as ctx:
+            parse_history_time("30m", today=self.TODAY)
+        self.assertIn("最大跨度", str(ctx.exception))
+        with self.assertRaises(HistoryError):
+            parse_history_time("3y", today=self.TODAY)
+        with self.assertRaises(HistoryError):
+            parse_history_time("0d", today=self.TODAY)
+        with self.assertRaises(HistoryError):
+            parse_history_time("abc", today=self.TODAY)
+
+    def test_single_day_tokens_and_future_rejection(self) -> None:
+        expected = {
+            "2026-12-01": date(2026, 12, 1),
+            "2026/12/01": date(2026, 12, 1),
+            "12-01": date(2026, 12, 1),
+            "01-05": date(2026, 1, 5),
+            "昨天": date(2026, 12, 17),
+            "前天": date(2026, 12, 16),
+        }
+        for token, target in expected.items():
+            with self.subTest(token=token):
+                query = parse_history_time(token, today=self.TODAY)
+                self.assertEqual(query.kind, "date")
+                self.assertEqual(query.start_date, target)
+                self.assertEqual(query.end_date, target)
+                self.assertEqual(query.requested_date, target)
+        for token in ("昨天", "前天", "1w", "2026-12-01", "12-01"):
+            self.assertTrue(is_history_time_token(token))
+        for token in ("日汇", "100", "10000", "美汇"):
+            self.assertFalse(is_history_time_token(token))
+        with self.assertRaises(HistoryError) as ctx:
+            parse_history_time("2027-01-01", today=self.TODAY)
+        self.assertIn("未来", str(ctx.exception))
+        with self.assertRaises(HistoryError):
+            parse_history_time("2026-13-40", today=self.TODAY)
+
+    def test_sina_html_table_parsing(self) -> None:
+        records = parse_sina_history_html(SINA_HISTORY_HTML_JPY)
+        self.assertEqual(len(records), 3)
+        first = records[0]
+        self.assertEqual(first.date, "2026-12-18")
+        self.assertEqual(first.spot_buy, Decimal("4.1416"))
+        self.assertEqual(first.cash_buy, Decimal("4.1416"))
+        self.assertEqual(first.spot_sell, Decimal("4.1736"))
+        self.assertEqual(first.central_parity, Decimal("4.1495"))
+        self.assertEqual(first.middle, Decimal("4.1495"))
+        third = records[2]
+        self.assertEqual(third.date, "2026-12-12")
+        self.assertIsNone(third.central_parity)
+        self.assertEqual(third.middle, Decimal("4.1492"))
+        with self.assertRaises(HistoryError):
+            parse_sina_history_html("")
+        with self.assertRaises(HistoryError):
+            parse_sina_history_html("<html><body>页面改版</body></html>")
+        with self.assertRaises(HistoryError):
+            parse_sina_history_html(SINA_HISTORY_HTML_JPY.replace("4.1416", "abc", 1))
+        self.assertEqual(parse_sina_history_html(build_sina_history_html([])), [])
+
+    def test_history_text_formatting_and_alignment(self) -> None:
+        record = HistoryRecord(
+            date="2026-12-12",
+            spot_buy=Decimal("4.1244"),
+            cash_buy=Decimal("4.1244"),
+            spot_sell=Decimal("4.1562"),
+            middle=Decimal("4.1492"),
+        )
+        single = format_history_single(
+            record,
+            "JPY",
+            fallback_note="目标日期 2026-12-13 休市，已取最近有效发布日 2026-12-12",
+        )
+        self.assertIn("中国银行历史牌价 · 日元 (JPY)", single)
+        self.assertIn("日期：2026-12-12", single)
+        self.assertIn("现汇买入价：4.1244", single)
+        self.assertIn("现汇卖出价：4.1562", single)
+        self.assertIn(
+            "目标日期 2026-12-13 休市，已取最近有效发布日 2026-12-12", single
+        )
+        self.assertIn(HISTORY_SOURCE_TEXT, single)
+        self.assertEqual(
+            HISTORY_SOURCE_TEXT,
+            "数据来源：中国银行历史牌价（新浪财经归档），仅供参考",
+        )
+        self.assertNotIn("免验证", single)
+
+        short = make_history_records(date(2026, 10, 1), 45)
+        rows_week, granularity_week = align_history_rows(short, 30)
+        self.assertEqual(granularity_week, "week")
+        self.assertLessEqual(len(rows_week), 30)
+        weekly_text = format_history_range(short, "JPY", "近 45 天", max_rows=30)
+        self.assertIn("按周对齐", weekly_text)
+        self.assertIn("日期        现汇买入   现汇卖出", weekly_text)
+        self.assertIn(HISTORY_FOOTER_TEXT, weekly_text)
+        row_lines = [line for line in weekly_text.splitlines() if line.startswith("20")]
+        self.assertLessEqual(len(row_lines), 30)
+
+        long_records = make_history_records(date(2024, 1, 1), 800)
+        rows_month, granularity_month = align_history_rows(long_records, 30)
+        self.assertEqual(granularity_month, "month")
+        self.assertLessEqual(len(rows_month), 30)
+        monthly_text = format_history_range(
+            long_records, "JPY", "近 800 天", max_rows=30
+        )
+        self.assertIn("按月对齐", monthly_text)
+        rows_tiny, granularity_tiny = align_history_rows(long_records, 5)
+        self.assertEqual(granularity_tiny, "month")
+        self.assertEqual(len(rows_tiny), 5)
+
+
+class HistoryClientTest(unittest.IsolatedAsyncioTestCase):
+    async def test_past_range_local_cache_zero_network(self) -> None:
+        rows = sample_history_records_jpy()
+        today = date(2026, 12, 20)
+        query = HistoryTimeQuery(
+            "range", date(2026, 12, 1), date(2026, 12, 18), "近 18 天"
+        )
+        source = FakeHistorySource(rows)
+        cache_path = TEST_DATA_ROOT / uuid.uuid4().hex / "history_cache.json"
+        client = HistoryClient(
+            fetcher=source,
+            cache_path=cache_path,
+            clock=FakeClock(),
+            today_provider=lambda: today,
+        )
+        first = await client.get_history("JPY", query)
+        self.assertEqual(len(first.records), 16)
+        self.assertEqual(first.records[0].date, "2026-12-01")
+        self.assertEqual(first.records[-1].date, "2026-12-18")
+        self.assertEqual(len(source.calls), 1)
+        self.assertTrue(cache_path.is_file())
+        cache_text = cache_path.read_text(encoding="utf-8")
+        self.assertIn("2026-12-18", cache_text)
+        self.assertNotIn("2026-12-19", cache_text)
+        cache_data = json.loads(cache_text)
+        self.assertIn("JPY", cache_data["currencies"])
+        self.assertIn(
+            "2026-12-18", cache_data["currencies"]["JPY"]["dates"]
+        )
+
+        second = await client.get_history("JPY", query)
+        self.assertEqual(len(second.records), 16)
+        self.assertEqual(len(source.calls), 1)
+
+        other_source = FakeHistorySource(rows)
+        other_client = HistoryClient(
+            fetcher=other_source,
+            cache_path=cache_path,
+            clock=FakeClock(),
+            today_provider=lambda: today,
+        )
+        third = await other_client.get_history("JPY", query)
+        self.assertEqual(len(third.records), 16)
+        self.assertEqual(other_source.calls, [])
+
+    async def test_today_uses_short_ttl_memory_cache(self) -> None:
+        rows = sample_history_records_jpy()
+        today = date(2026, 12, 18)
+        query = HistoryTimeQuery("range", today, today, "今日")
+        source = FakeHistorySource(rows)
+        clock = FakeClock(1000.0)
+        cache_path = TEST_DATA_ROOT / uuid.uuid4().hex / "history_cache.json"
+        client = HistoryClient(
+            fetcher=source,
+            cache_path=cache_path,
+            clock=clock,
+            today_provider=lambda: today,
+            cache_ttl=60,
+        )
+        first = await client.get_history("JPY", query)
+        self.assertEqual(len(first.records), 1)
+        self.assertEqual(first.records[0].date, "2026-12-18")
+        self.assertEqual(len(source.calls), 1)
+        second = await client.get_history("JPY", query)
+        self.assertEqual(len(second.records), 1)
+        self.assertEqual(len(source.calls), 1)
+        clock.advance(61)
+        third = await client.get_history("JPY", query)
+        self.assertEqual(len(third.records), 1)
+        self.assertEqual(len(source.calls), 2)
+        self.assertFalse(cache_path.exists())
+
+    async def test_disabled_cache_no_disk_write(self) -> None:
+        rows = sample_history_records_jpy()
+        today = date(2026, 12, 20)
+        query = HistoryTimeQuery(
+            "range", date(2026, 12, 1), date(2026, 12, 18), "近 18 天"
+        )
+        source = FakeHistorySource(rows)
+        cache_path = TEST_DATA_ROOT / uuid.uuid4().hex / "history_cache.json"
+        client = HistoryClient(
+            fetcher=source,
+            cache_path=cache_path,
+            clock=FakeClock(),
+            today_provider=lambda: today,
+            enable_cache=False,
+        )
+        await client.get_history("JPY", query)
+        self.assertFalse(cache_path.exists())
+        self.assertEqual(len(source.calls), 1)
+        await client.get_history("JPY", query)
+        self.assertEqual(len(source.calls), 2)
+
+    async def test_concurrent_requests_share_single_fetch(self) -> None:
+        rows = sample_history_records_jpy()
+        today = date(2026, 12, 20)
+        query = HistoryTimeQuery(
+            "range", date(2026, 12, 1), date(2026, 12, 18), "近 18 天"
+        )
+        source = FakeHistorySource(rows, delay=0.01)
+        cache_path = TEST_DATA_ROOT / uuid.uuid4().hex / "history_cache.json"
+        client = HistoryClient(
+            fetcher=source,
+            cache_path=cache_path,
+            clock=FakeClock(),
+            today_provider=lambda: today,
+        )
+        results = await asyncio.gather(
+            *[client.get_history("JPY", query) for _ in range(5)]
+        )
+        self.assertTrue(all(len(result.records) == 16 for result in results))
+        self.assertEqual(len(source.calls), 1)
+
+    async def test_single_day_and_weekend_fallback(self) -> None:
+        rows = sample_history_records_jpy()
+        today = date(2026, 12, 18)
+        source = FakeHistorySource(rows)
+        cache_path = TEST_DATA_ROOT / uuid.uuid4().hex / "history_cache.json"
+        client = HistoryClient(
+            fetcher=source,
+            cache_path=cache_path,
+            clock=FakeClock(),
+            today_provider=lambda: today,
+        )
+        query = parse_history_time("2026-12-13", today=today)
+        result = await client.get_history("JPY", query)
+        self.assertTrue(result.is_single)
+        self.assertEqual(result.actual_date, "2026-12-12")
+        self.assertEqual(len(result.records), 1)
+        self.assertEqual(result.records[0].date, "2026-12-12")
+        self.assertEqual(
+            result.fallback_note,
+            "目标日期 2026-12-13 休市，已取最近有效发布日 2026-12-12",
+        )
+        calls = len(source.calls)
+        again = await client.get_history("JPY", query)
+        self.assertEqual(len(source.calls), calls)
+        self.assertEqual(again.fallback_note, result.fallback_note)
+        today_query = parse_history_time("2026-12-18", today=today)
+        today_result = await client.get_history("JPY", today_query)
+        self.assertEqual(today_result.actual_date, "2026-12-18")
+        self.assertEqual(today_result.fallback_note, "")
+
+    async def test_pagination_and_thp_mapping(self) -> None:
+        rows = make_history_records(date(2026, 10, 1), 60)
+        today = date(2026, 12, 20)
+        query = HistoryTimeQuery(
+            "range", date(2026, 10, 1), date(2026, 11, 29), "近 2 个月"
+        )
+        source = FakeHistorySource(rows_by_money_code={"THP": rows})
+        cache_path = TEST_DATA_ROOT / uuid.uuid4().hex / "history_cache.json"
+        client = HistoryClient(
+            fetcher=source,
+            cache_path=cache_path,
+            clock=FakeClock(),
+            today_provider=lambda: today,
+        )
+        result = await client.get_history("THB", query)
+        self.assertEqual(len(result.records), 60)
+        self.assertEqual(len(source.calls), 2)
+        first_query = parse_qs(urlparse(source.calls[0]).query)
+        second_query = parse_qs(urlparse(source.calls[1]).query)
+        self.assertEqual(first_query["money_code"], ["THP"])
+        self.assertEqual(first_query["page"], ["1"])
+        self.assertEqual(second_query["money_code"], ["THP"])
+        self.assertEqual(second_query["page"], ["2"])
+
+    async def test_unsupported_currency_and_fetch_failure(self) -> None:
+        source = FakeHistorySource([])
+        cache_path = TEST_DATA_ROOT / uuid.uuid4().hex / "history_cache.json"
+        client = HistoryClient(
+            fetcher=source,
+            cache_path=cache_path,
+            clock=FakeClock(),
+            today_provider=lambda: date(2026, 12, 18),
+        )
+        with self.assertRaises(HistoryError) as ctx:
+            await client.get_history(
+                "RUB",
+                HistoryTimeQuery(
+                    "range", date(2026, 12, 1), date(2026, 12, 18), "近 1 周"
+                ),
+            )
+        self.assertIn("暂不支持该币种", str(ctx.exception))
+        self.assertEqual(source.calls, [])
+
+        failing = FakeHistorySource(sample_history_records_jpy())
+        failing.fail = True
+        failing_client = HistoryClient(
+            fetcher=failing,
+            cache_path=cache_path,
+            clock=FakeClock(),
+            today_provider=lambda: date(2026, 12, 20),
+        )
+        with self.assertRaises(HistoryError):
+            await failing_client.get_history(
+                "JPY",
+                HistoryTimeQuery(
+                    "range", date(2026, 12, 1), date(2026, 12, 18), "近 18 天"
+                ),
+            )
+
+
+# ---------------------------------------------------------------------------
+# 纯 Pillow 本地绘图引擎
+# ---------------------------------------------------------------------------
+
+
+class ChartRendererTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.rates = sample_rates()
+        self.renderer = ChartRenderer(
+            charts_dir=TEST_DATA_ROOT / uuid.uuid4().hex / "charts"
+        )
+
+    def _png_size(
+        self, path: Path, expected_width: int, expected_height: int | None = None
+    ) -> tuple[int, int]:
+        self.assertTrue(path.is_file())
+        self.assertGreater(path.stat().st_size, 500)
+        with Image.open(path) as image:
+            self.assertEqual(image.format, "PNG")
+            width, height = image.size
+        self.assertEqual(width, expected_width)
+        if expected_height is not None:
+            self.assertEqual(height, expected_height)
+        return width, height
+
+    def test_spot_single_card_variants(self) -> None:
+        base = self.renderer.render_spot_single_card(self.rates["JPY"])
+        _, base_height = self._png_size(base, 560)
+        self.assertGreater(base_height, 400)
+        detail = self.renderer.render_spot_single_card(
+            self.rates["JPY"],
+            include_cash_and_middle=True,
+            from_stale_cache=True,
+        )
+        _, detail_height = self._png_size(detail, 560)
+        self.assertGreater(detail_height, base_height)
+        cash = self.renderer.render_spot_single_card(self.rates["TWD"])
+        self._png_size(cash, 560)
+        no_spot = self.renderer.render_spot_single_card(
+            self.rates["TWD"], fallback_to_cash_when_no_spot=False
+        )
+        self._png_size(no_spot, 560)
+
+    def test_spot_overview_card_adaptive_height(self) -> None:
+        two = self.renderer.render_spot_overview_card(
+            self.rates,
+            ["JPY", "USD"],
+            "中国银行外汇牌价 · 多币种速览",
+        )
+        _, height_two = self._png_size(two, 680)
+        five = self.renderer.render_spot_overview_card(
+            self.rates,
+            ["JPY", "USD", "TWD", "GBP", "EUR"],
+            "中国银行外汇牌价 · 多币种速览",
+            include_cash_and_middle=True,
+        )
+        _, height_five = self._png_size(five, 680)
+        self.assertGreater(height_five, height_two)
+
+    def test_history_chart_1w_1m_1y(self) -> None:
+        cases = [
+            ("1w", make_history_records(date(2026, 12, 12), 7), "近 1 周"),
+            ("1m", make_history_records(date(2026, 11, 18), 30), "近 1 个月"),
+            ("1y", make_history_records(date(2025, 12, 18), 260), "近 1 年"),
+        ]
+        for label, records, period in cases:
+            with self.subTest(period=label):
+                path = self.renderer.render_history_chart(
+                    records, "日元 (JPY)", period
+                )
+                width, height = self._png_size(path, 1140, 600)
+                self.assertEqual((width, height), (1140, 600))
+                self.assertGreater(path.stat().st_size, 2000)
+
+        with self.assertRaises(ChartRenderError):
+            build_history_chart_image(
+                make_history_records(date(2026, 12, 1), 1), "日元 (JPY)", "单日"
+            )
+
+    def test_nice_axis_and_step(self) -> None:
+        self.assertGreater(nice_step(0.12, 5), 0)
+        axis_min, axis_max, axis_step, ticks = compute_nice_axis(
+            [4.10, 4.22], target_ticks=5
+        )
+        self.assertLessEqual(axis_min, 4.10)
+        self.assertGreaterEqual(axis_max, 4.22)
+        self.assertGreater(axis_step, 0)
+        self.assertTrue(5 <= len(ticks) <= 7)
+        self.assertEqual(ticks, sorted(ticks))
+
+    def test_extreme_label_avoidance_no_overlap_no_line_crossing(self) -> None:
+        anchors = [
+            ExtremeAnchor("sell_high", "卖高 4.2000", (120, 70), "#F57272"),
+            ExtremeAnchor("sell_low", "卖低 4.1000", (260, 300), "#F57272"),
+            ExtremeAnchor("buy_high", "买高 4.1800", (120, 95), "#42D3A4"),
+            ExtremeAnchor("buy_low", "买低 4.0800", (260, 330), "#42D3A4"),
+        ]
+        segments = [
+            ((80, 80), (300, 280)),
+            ((80, 110), (300, 310)),
+        ]
+        mean_lines = [180.0, 210.0]
+        fixed_rects = [(90, 170, 150, 192)]
+        bounds = (60, 40, 420, 360)
+        placements = plan_extreme_labels(
+            anchors,
+            segments=segments,
+            mean_lines=mean_lines,
+            fixed_rects=fixed_rects,
+            bounds=bounds,
+            measure=lambda text: (len(text) * 8.0, 14.0),
+            line_x_range=(60, 420),
+        )
+        self.assertEqual(len(placements), 4)
+        self.assertEqual(
+            {placement.key for placement in placements},
+            {"sell_high", "sell_low", "buy_high", "buy_low"},
+        )
+        for placement in placements:
+            x0, y0, x1, y1 = placement.rect
+            self.assertGreaterEqual(x0, bounds[0] - 0.01)
+            self.assertGreaterEqual(y0, bounds[1] - 0.01)
+            self.assertLessEqual(x1, bounds[2] + 0.01)
+            self.assertLessEqual(y1, bounds[3] + 0.01)
+            for seg_start, seg_end in segments:
+                self.assertFalse(
+                    chart_renderer._segment_hits_rect(
+                        seg_start, seg_end, placement.rect, 0.5
+                    )
+                )
+            for line_y in mean_lines:
+                self.assertFalse(y0 <= line_y <= y1)
+            self.assertFalse(
+                chart_renderer._rects_overlap(
+                    placement.rect, fixed_rects[0], 0.5
+                )
+            )
+        for index in range(len(placements)):
+            for other in range(index + 1, len(placements)):
+                self.assertFalse(
+                    chart_renderer._rects_overlap(
+                        placements[index].rect,
+                        placements[other].rect,
+                        1.0,
+                    )
+                )
+
+    def test_charts_dir_cleanup_old_pngs(self) -> None:
+        charts_dir = TEST_DATA_ROOT / uuid.uuid4().hex / "charts"
+        charts_dir.mkdir(parents=True, exist_ok=True)
+        old_file = charts_dir / "old.png"
+        old_file.write_bytes(b"old")
+        old_time = time.time() - 700
+        os.utime(old_file, (old_time, old_time))
+        fresh_file = charts_dir / "fresh.png"
+        fresh_file.write_bytes(b"fresh")
+        renderer = ChartRenderer(charts_dir=charts_dir, max_age_seconds=600)
+        path = renderer.render_spot_single_card(self.rates["JPY"])
+        self.assertTrue(path.is_file())
+        self.assertFalse(old_file.exists())
+        self.assertTrue(fresh_file.exists())
+
+    def test_missing_font_raises_chart_render_error(self) -> None:
+        with patch.object(chart_renderer, "font_candidate_paths", return_value=[]):
+            with self.assertRaises(ChartRenderError):
+                self.renderer.render_spot_single_card(self.rates["JPY"])
+        image = build_spot_single_image(self.rates["JPY"])
+        self.assertIsNotNone(image)
+        overview = build_spot_overview_image(
+            self.rates, ["JPY"], "中国银行外汇牌价 · 多币种速览"
+        )
+        self.assertIsNotNone(overview)
+
+
+# ---------------------------------------------------------------------------
+# v0.6.0 主流程：输出模式、历史指令与 LLM 工具
+# ---------------------------------------------------------------------------
+
+
+class PluginV060Test(PluginTestBase):
+    async def test_default_output_mode_generates_images(self) -> None:
+        data_dir = TEST_DATA_ROOT / uuid.uuid4().hex
+        plugin, source, _ = self.build_plugin(text_mode=False, data_dir=data_dir)
+        self.assertEqual(plugin._spot_output_mode(), "仅图片")
+        overview = await self.run_command_result(plugin, "/fx")
+        self.assertEqual(overview.kind, "image")
+        self.assertTrue(Path(overview.image_path).is_file())
+        self.assertEqual(Path(overview.image_path).parent.parent, data_dir)
+        with Image.open(overview.image_path) as image:
+            self.assertEqual(image.format, "PNG")
+            self.assertEqual(image.size[0], 680)
+        single = await self.run_command_result(plugin, "/fx 日汇")
+        self.assertEqual(single.kind, "image")
+        with Image.open(single.image_path) as image:
+            self.assertEqual(image.size[0], 560)
+        conversion = await self.run_command_result(plugin, "/fx 10000 日汇")
+        self.assertEqual(conversion.kind, "plain")
+        self.assertIn("415.03 人民币 (CNY)", conversion.get_plain_text())
+        self.assertEqual(source.calls, 1)
+
+    async def test_spot_output_modes_and_fallback(self) -> None:
+        text_plugin, _, _ = self.build_plugin(
+            {"data_and_display": {"spot_output_mode": "仅文字"}},
+            text_mode=False,
+        )
+        text_result = await self.run_command_result(text_plugin, "/fx 日汇")
+        self.assertEqual(text_result.kind, "plain")
+        self.assertIn(
+            "中国银行外汇牌价 · 日元 (JPY)", text_result.get_plain_text()
+        )
+
+        both_plugin, _, _ = self.build_plugin(
+            {"data_and_display": {"spot_output_mode": "文字 + 图片"}},
+            text_mode=False,
+        )
+        both_result = await self.run_command_result(both_plugin, "/fx 日汇")
+        self.assertEqual(both_result.kind, "chain")
+        self.assertEqual(len(both_result.chain), 2)
+        self.assertIsInstance(both_result.chain[0], Comp.Plain)
+        self.assertIsInstance(both_result.chain[1], Comp.Image)
+        self.assertIn(
+            "中国银行外汇牌价 · 日元 (JPY)", both_result.chain[0].text
+        )
+        self.assertTrue(Path(both_result.chain[1].path).is_file())
+
+        for mode in ("仅图片", "文字 + 图片"):
+            with self.subTest(fallback_mode=mode):
+                plugin, _, _ = self.build_plugin(
+                    {"data_and_display": {"spot_output_mode": mode}},
+                    text_mode=False,
+                )
+                with patch.object(
+                    plugin._renderer,
+                    "render_spot_single_card",
+                    side_effect=ChartRenderError("no font"),
+                ):
+                    result = await self.run_command_result(plugin, "/fx 日汇")
+                self.assertEqual(result.kind, "plain")
+                self.assertIn(
+                    "中国银行外汇牌价 · 日元 (JPY)", result.get_plain_text()
+                )
+
+    async def test_history_output_modes_and_single_day_text(self) -> None:
+        rows = make_history_records(date(2026, 10, 1), 90)
+        today = date(2026, 12, 18)
+
+        def build(mode: str, **data_extra: Any):
+            source = FakeHistorySource(rows)
+            data = {
+                "data_and_display": {
+                    "history_output_mode": mode,
+                    **data_extra,
+                }
+            }
+            plugin, _, _ = self.build_plugin(
+                data,
+                text_mode=False,
+                history_fetcher=source,
+                history_today=today,
+            )
+            return plugin, source
+
+        image_plugin, _ = build("仅图片")
+        image_result = await self.run_command_result(image_plugin, "/fx 日汇 1w")
+        self.assertEqual(image_result.kind, "image")
+        self.assertTrue(Path(image_result.image_path).is_file())
+        with Image.open(image_result.image_path) as image:
+            self.assertEqual(image.size, (1140, 600))
+
+        text_plugin, _ = build("仅文字")
+        text_result = await self.run_command_result(text_plugin, "/fx 日汇 1w")
+        self.assertEqual(text_result.kind, "plain")
+        text = text_result.get_plain_text()
+        self.assertIn("中国银行历史牌价 · 日元 (JPY) · 近 1 周", text)
+        self.assertIn("日期        现汇买入   现汇卖出", text)
+        self.assertIn(HISTORY_FOOTER_TEXT, text)
+
+        both_plugin, _ = build("文字 + 图片")
+        both_result = await self.run_command_result(both_plugin, "/fx 日汇 1w")
+        self.assertEqual(both_result.kind, "chain")
+        self.assertIsInstance(both_result.chain[0], Comp.Plain)
+        self.assertIsInstance(both_result.chain[1], Comp.Image)
+        self.assertIn(
+            "中国银行历史牌价 · 日元 (JPY) · 近 1 周",
+            both_result.chain[0].text,
+        )
+        self.assertTrue(Path(both_result.chain[1].path).is_file())
+
+        auto_text_plugin, _ = build(
+            "自动（超行数出图）", history_max_text_rows=30
+        )
+        auto_text = await self.run_command_result(
+            auto_text_plugin, "/fx 日汇 1w"
+        )
+        self.assertEqual(auto_text.kind, "plain")
+        self.assertIn(
+            "中国银行历史牌价 · 日元 (JPY) · 近 1 周",
+            auto_text.get_plain_text(),
+        )
+
+        auto_image_plugin, _ = build(
+            "自动（超行数出图）", history_max_text_rows=3
+        )
+        auto_image = await self.run_command_result(
+            auto_image_plugin, "/fx 日汇 1w"
+        )
+        self.assertEqual(auto_image.kind, "image")
+        self.assertTrue(Path(auto_image.image_path).is_file())
+
+        single_plugin, _ = build("仅图片")
+        single_result = await self.run_command_result(
+            single_plugin, "/fx 日汇 2026-12-12"
+        )
+        self.assertEqual(single_result.kind, "plain")
+        single_text = single_result.get_plain_text()
+        self.assertIn("日期：2026-12-12", single_text)
+        self.assertIn(HISTORY_SOURCE_TEXT, single_text)
+
+        fallback_plugin, _ = build("仅图片")
+        with patch.object(
+            fallback_plugin._renderer,
+            "render_history_chart",
+            side_effect=ChartRenderError("render failed"),
+        ):
+            fallback_result = await self.run_command_result(
+                fallback_plugin, "/fx 日汇 1w"
+            )
+        self.assertEqual(fallback_result.kind, "plain")
+        self.assertIn(
+            "中国银行历史牌价 · 日元 (JPY) · 近 1 周",
+            fallback_result.get_plain_text(),
+        )
+
+    async def test_history_routes_and_error_messages(self) -> None:
+        rows = sample_history_records_jpy()
+        today = date(2026, 12, 18)
+        source = FakeHistorySource(rows)
+        plugin, _, _ = self.build_plugin(
+            {"data_and_display": {"history_output_mode": "仅文字"}},
+            text_mode=False,
+            history_fetcher=source,
+            history_today=today,
+        )
+        for command, needle in (
+            ("/fx 日汇 1w", "中国银行历史牌价 · 日元 (JPY) · 近 1 周"),
+            ("/fx 1w 日汇", "中国银行历史牌价 · 日元 (JPY) · 近 1 周"),
+            ("/fx 历史 日汇 1w", "中国银行历史牌价 · 日元 (JPY) · 近 1 周"),
+            ("/fx 走势 日汇 1m", "中国银行历史牌价 · 日元 (JPY) · 近 1 个月"),
+            ("/fx 日汇 2026-12-12", "日期：2026-12-12"),
+            ("/fx 日汇 12-12", "日期：2026-12-12"),
+            ("/fx 日汇 2026/12/12", "日期：2026-12-12"),
+            ("/fx 日汇 昨天", "日期：2026-12-17"),
+            ("/fx 日汇 前天", "日期：2026-12-16"),
+        ):
+            with self.subTest(command=command):
+                result = await self.run_command(plugin, command)
+                self.assertIn(needle, result)
+
+        fallback = await self.run_command(plugin, "/fx 日汇 2026-12-13")
+        self.assertIn(
+            "目标日期 2026-12-13 休市，已取最近有效发布日 2026-12-12",
+            fallback,
+        )
+
+        for command, needle in (
+            ("/fx 卢布 1w", "暂不支持该币种"),
+            ("/fx 人民币 1w", "暂无中行历史外汇牌价"),
+            ("/fx 日汇 30m", "最大跨度"),
+            ("/fx 日汇 2027-01-01", "未来"),
+            ("/fx 历史", "历史查询需要指定时间范围或日期"),
+            ("/fx 1w", "请指定要查询历史的币种"),
+            ("/fx 日汇 美汇 1w", "一次只能查询一个币种"),
+            ("/fx 日汇 1w 1m", "一次只能指定一个"),
+        ):
+            with self.subTest(error_command=command):
+                reply = await self.run_command(plugin, command)
+                self.assertIn(needle, reply)
+
+    async def test_history_switch_permission_and_admin_exemption(self) -> None:
+        rows = sample_history_records_jpy()
+        today = date(2026, 12, 18)
+        config = {
+            "basic": {"plugin_admin_ids": [ADMIN_WHITELIST_ID]},
+            "command_switches": {"history": False},
+            "data_and_display": {"history_output_mode": "仅文字"},
+        }
+        source = FakeHistorySource(rows)
+        plugin, _, _ = self.build_plugin(
+            config,
+            text_mode=False,
+            history_fetcher=source,
+            history_today=today,
+        )
+        denied = await self.run_command(plugin, "/fx 日汇 1w")
+        self.assertIn("权限不足", denied)
+        self.assertIn("历史与走势", denied)
+        self.assertEqual(source.calls, [])
+
+        help_reply = await self.run_command(plugin, "fx help")
+        self.assertNotIn("/fx 日汇 1w", help_reply)
+        self.assertNotIn("历史牌价与走势分析", help_reply)
+
+        for role, sender_id, admin in (
+            ("native", NATIVE_ADMIN_ID, True),
+            ("whitelist", ADMIN_WHITELIST_ID, False),
+        ):
+            with self.subTest(role=role):
+                admin_source = FakeHistorySource(rows)
+                admin_plugin, _, _ = self.build_plugin(
+                    config,
+                    text_mode=False,
+                    history_fetcher=admin_source,
+                    history_today=today,
+                )
+                reply = await self.run_command(
+                    admin_plugin,
+                    "/fx 日汇 1w",
+                    sender_id=sender_id,
+                    admin=admin,
+                )
+                self.assertIn("中国银行历史牌价 · 日元 (JPY) · 近 1 周", reply)
+                self.assertGreaterEqual(len(admin_source.calls), 1)
+                admin_help = await self.run_command(
+                    admin_plugin,
+                    "fx help",
+                    sender_id=sender_id,
+                    admin=admin,
+                )
+                self.assertEqual(admin_help, plugin_main.HELP_TEXT)
+                self.assertIn("/fx 日汇 1w", admin_help)
+
+    async def test_history_local_cache_via_main(self) -> None:
+        rows = sample_history_records_jpy()
+        today = date(2026, 12, 20)
+        source = FakeHistorySource(rows)
+        data_dir = TEST_DATA_ROOT / uuid.uuid4().hex
+        plugin, _, _ = self.build_plugin(
+            {"data_and_display": {"history_output_mode": "仅文字"}},
+            text_mode=False,
+            data_dir=data_dir,
+            history_fetcher=source,
+            history_today=today,
+        )
+        first = await self.run_command(plugin, "/fx 日汇 1w")
+        self.assertIn("中国银行历史牌价 · 日元 (JPY) · 近 1 周", first)
+        calls_after_first = len(source.calls)
+        self.assertGreaterEqual(calls_after_first, 1)
+        self.assertTrue((data_dir / "history_cache.json").is_file())
+        second = await self.run_command(plugin, "/fx 日汇 1w")
+        self.assertIn("中国银行历史牌价 · 日元 (JPY) · 近 1 周", second)
+        self.assertEqual(len(source.calls), calls_after_first)
+
+    async def test_llm_tool_history_period_and_date(self) -> None:
+        rows = sample_history_records_jpy()
+        today = date(2026, 12, 18)
+        source = FakeHistorySource(rows)
+        plugin, _, _ = self.build_plugin(
+            {"command_switches": {"history": False}},
+            history_fetcher=source,
+            history_today=today,
+        )
+        event = FakeEvent("hi")
+        period_reply = await plugin.query_boc_fx(
+            event, currencies="日汇", period="1w"
+        )
+        self.assertIn("中国银行历史牌价 · 日元 (JPY) · 近 1 周", period_reply)
+        self.assertIn(HISTORY_FOOTER_TEXT, period_reply)
+        date_reply = await plugin.query_boc_fx(
+            event, currencies="日元", date="2026-12-12"
+        )
+        self.assertIn("日期：2026-12-12", date_reply)
+        self.assertIn(HISTORY_SOURCE_TEXT, date_reply)
+        yesterday_reply = await plugin.query_boc_fx(
+            event, currencies="日元", date="昨天"
+        )
+        self.assertIn("日期：2026-12-17", yesterday_reply)
+        both = await plugin.query_boc_fx(
+            event, currencies="日元", period="1w", date="2026-12-12"
+        )
+        self.assertIn("只能提供一个", both)
+        multi = await plugin.query_boc_fx(
+            event, currencies="日汇 美汇", period="1w"
+        )
+        self.assertIn("一次只能指定一个币种", multi)
+        with_amount = await plugin.query_boc_fx(
+            event, currencies="日汇", period="1w", amount=100
+        )
+        self.assertIn("不支持金额换算", with_amount)
+        unsupported = await plugin.query_boc_fx(
+            event, currencies="卢布", period="1w"
+        )
+        self.assertIn("暂不支持该币种", unsupported)
+        missing = await plugin.query_boc_fx(event, period="1w")
+        self.assertIn("历史查询需要指定一个币种", missing)
 
 
 # ---------------------------------------------------------------------------
@@ -1967,7 +3553,12 @@ class StaticReleaseChecksTest(unittest.TestCase):
                     ):
                         self.fail(f"{path} 不应通过 getattr 访问 self 上的 logger")
 
-        for name in ("main.py", "boc_client.py"):
+        for name in (
+            "main.py",
+            "boc_client.py",
+            "history_client.py",
+            "chart_renderer.py",
+        ):
             tree = ast.parse((ROOT / name).read_text(encoding="utf-8"))
             imported = False
             for node in ast.walk(tree):
@@ -2000,7 +3591,8 @@ class StaticReleaseChecksTest(unittest.TestCase):
         self.assertIn("外汇牌价", meta["short_desc"])
         self.assertIn("/fx", meta["short_desc"])
         self.assertIn("LLM 工具", meta["short_desc"])
-        self.assertEqual(meta["version"], "0.5.1")
+        self.assertIn("历史", meta["short_desc"])
+        self.assertEqual(meta["version"], "0.6.0")
         self.assertEqual(meta["author"], "Hikasa-aoyao")
         self.assertEqual(
             meta["repo"], "https://github.com/Hikasa-aoyao/astrbot_plugin_boc_fx"
@@ -2011,144 +3603,251 @@ class StaticReleaseChecksTest(unittest.TestCase):
 
         desc = meta["desc"]
         for keyword in (
+            "中国银行",
             "45",
+            "历史",
             "/fx",
-            "日汇",
-            "美汇",
-            "/fx list",
-            "/fx help",
             "query_boc_fx",
-            "插件管理员",
-            "内存缓存",
-            "0.5.1",
-            "普通用户",
-            "指令形态",
-            "历史牌价",
-            "走势分析",
+            "仅供参考",
         ):
             self.assertIn(keyword, desc)
+        self.assertLessEqual(len(desc), 200)
 
-    def test_conf_schema_has_exactly_sixteen_items(self) -> None:
-        schema = json.loads(
-            (ROOT / "_conf_schema.json").read_text(encoding="utf-8")
-        )
-        expected_keys = [
-            "enabled",
-            "admin_only",
-            "plugin_admin_ids",
-            "allow_cmd_overview",
-            "allow_cmd_single",
-            "allow_cmd_multi",
-            "allow_cmd_convert",
-            "allow_cmd_list",
-            "allow_cmd_help",
-            "allow_llm_tool",
-            "currency_scope",
-            "default_currencies",
-            "include_cash_and_middle",
-            "fallback_to_cash_when_no_spot",
-            "cache_ttl_seconds",
-            "request_timeout_seconds",
-        ]
-        self.assertEqual(list(schema.keys()), expected_keys)
-        self.assertEqual(len(schema), 16)
-
-        expected_types = {
-            "enabled": "bool",
-            "admin_only": "bool",
-            "plugin_admin_ids": "list",
-            "allow_cmd_overview": "bool",
-            "allow_cmd_single": "bool",
-            "allow_cmd_multi": "bool",
-            "allow_cmd_convert": "bool",
-            "allow_cmd_list": "bool",
-            "allow_cmd_help": "bool",
-            "allow_llm_tool": "bool",
-            "currency_scope": "string",
-            "default_currencies": "list",
-            "include_cash_and_middle": "bool",
-            "fallback_to_cash_when_no_spot": "bool",
-            "cache_ttl_seconds": "int",
-            "request_timeout_seconds": "int",
+    def test_conf_schema_has_four_drawer_groups_and_twenty_one_leaves(self) -> None:
+        schema_text = (ROOT / "_conf_schema.json").read_text(encoding="utf-8")
+        self.assertNotIn("allow_llm_tool", schema_text)
+        self.assertNotIn("普通用户可用：", schema_text)
+        self.assertNotIn("普通用户可用", schema_text)
+        schema = json.loads(schema_text)
+        expected_groups = {
+            "basic": {
+                "description": "基础与权限",
+                "hint": (
+                    "插件总开关与插件管理员范围；"
+                    "AstrBot 原生管理员默认自动拥有本插件管理员权限。"
+                ),
+                "items": {
+                    "enabled": ("bool", True, "启用插件总开关"),
+                    "admin_only": ("bool", False, "仅插件管理员可触发"),
+                    "plugin_admin_ids": ("list", [], "额外插件管理员 ID 列表"),
+                },
+            },
+            "command_switches": {
+                "description": "指令开关",
+                "hint": (
+                    "控制 /fx 各类用法是否开放；"
+                    "插件管理员（AstrBot 原生管理员及额外插件管理员）"
+                    "不受以下开关影响。"
+                ),
+                "items": {
+                    "overview": ("bool", True, "/fx（常用币种速览）"),
+                    "single": ("bool", True, "/fx <单币种>（如 /fx 日汇）"),
+                    "multi": ("bool", True, "/fx <多币种>（如 /fx 日汇 美汇）"),
+                    "convert": (
+                        "bool",
+                        True,
+                        "/fx 金额换算（如 /fx 10000 日汇）",
+                    ),
+                    "list": ("bool", True, "/fx list（币种列表）"),
+                    "help": ("bool", True, "/fx help（使用说明）"),
+                    "history": ("bool", True, "/fx 历史与走势（如 /fx 日汇 1w）"),
+                },
+            },
+            "data_and_display": {
+                "description": "数据与展示",
+                "hint": "控制可查询的币种范围与牌价展示口径。",
+                "items": {
+                    "currency_scope": ("string", "全部 45 币种", "可查询币种范围"),
+                    "default_currencies": (
+                        "list",
+                        list(DEFAULT_CURRENCIES),
+                        "默认常用币种列表",
+                    ),
+                    "include_cash_and_middle": (
+                        "bool",
+                        False,
+                        "同时展示现钞价与中行折算价",
+                    ),
+                    "fallback_to_cash_when_no_spot": (
+                        "bool",
+                        True,
+                        "无现汇牌价时附注现钞参考",
+                    ),
+                    "spot_output_mode": ("string", "仅图片", "实时牌价输出形式"),
+                    "history_output_mode": ("string", "仅图片", "历史牌价输出形式"),
+                    "history_max_text_rows": ("int", 30, "历史纯文字最大行数"),
+                },
+            },
+            "network_and_cache": {
+                "description": "网络与缓存",
+                "hint": (
+                    "控制中行官网请求超时与内存缓存时长；"
+                    "实时抓取失败时自动回退最近一次成功缓存。"
+                ),
+                "items": {
+                    "cache_ttl_seconds": ("int", 60, "内存缓存时长（秒）"),
+                    "request_timeout_seconds": (
+                        "int",
+                        10,
+                        "请求中行官网超时（秒）",
+                    ),
+                    "history_max_days": ("int", 730, "历史查询最大跨度（天）"),
+                    "enable_history_cache": ("bool", True, "启用历史牌价本地缓存"),
+                },
+            },
         }
-        expected_defaults = {
-            "enabled": True,
-            "admin_only": False,
-            "plugin_admin_ids": [],
-            "allow_cmd_overview": True,
-            "allow_cmd_single": True,
-            "allow_cmd_multi": True,
-            "allow_cmd_convert": True,
-            "allow_cmd_list": True,
-            "allow_cmd_help": True,
-            "allow_llm_tool": True,
-            "currency_scope": "全部 45 币种",
-            "default_currencies": [
-                "JPY",
-                "USD",
-                "EUR",
-                "HKD",
-                "GBP",
-                "AUD",
-                "CAD",
-                "SGD",
-                "CHF",
-                "KRW",
-            ],
-            "include_cash_and_middle": False,
-            "fallback_to_cash_when_no_spot": True,
-            "cache_ttl_seconds": 60,
-            "request_timeout_seconds": 10,
+        self.assertEqual(list(schema.keys()), list(expected_groups.keys()))
+        leaf_count = 0
+        for group, group_spec in expected_groups.items():
+            with self.subTest(group=group):
+                node = schema[group]
+                self.assertEqual(node.get("description"), group_spec["description"])
+                self.assertEqual(node.get("type"), "object")
+                self.assertEqual(node.get("hint"), group_spec["hint"])
+                self.assertNotIn("default", node)
+                self.assertEqual(
+                    list(node.get("items", {}).keys()),
+                    list(group_spec["items"].keys()),
+                )
+                for key, (
+                    expected_type,
+                    expected_default,
+                    expected_description,
+                ) in group_spec["items"].items():
+                    leaf = node["items"][key]
+                    leaf_count += 1
+                    with self.subTest(group=group, leaf=key):
+                        self.assertEqual(leaf.get("type"), expected_type)
+                        self.assertEqual(leaf.get("default"), expected_default)
+                        self.assertEqual(
+                            leaf.get("description"), expected_description
+                        )
+                        self.assertIsInstance(leaf.get("hint"), str)
+                        self.assertGreaterEqual(len(leaf["hint"]), 10)
+        self.assertEqual(leaf_count, 21)
+
+        expected_switch_hints = {
+            "overview": "无参数触发 /fx 查看常用币种速览。",
+            "single": "查询单个币种牌价，如 /fx 日汇、/fx usd。",
+            "multi": "一次查询多个币种的牌价速览。",
+            "convert": "外币兑人民币、人民币购汇及外币交叉换算。",
+            "list": "查看当前可查询的币种列表。",
+            "help": "查看指令说明；非管理员仅展示当前开启的指令用法。",
+            "history": (
+                "查询历史日期或时间跨度牌价，如 /fx 日汇 1w、/fx 日汇 1m、"
+                "/fx 日汇 2026-12-01。"
+            ),
         }
-        for key, item in schema.items():
-            with self.subTest(key=key):
-                self.assertIsInstance(item.get("description"), str)
-                self.assertGreaterEqual(len(item["description"]), 4)
-                self.assertIsInstance(item.get("hint"), str)
-                self.assertGreaterEqual(len(item["hint"]), 15)
-                self.assertEqual(item.get("type"), expected_types[key])
-                self.assertEqual(item.get("default"), expected_defaults[key])
+        for key, hint in expected_switch_hints.items():
+            with self.subTest(switch_hint=key):
+                self.assertEqual(
+                    schema["command_switches"]["items"][key]["hint"], hint
+                )
+                self.assertNotIn(
+                    "普通用户可用",
+                    schema["command_switches"]["items"][key]["description"],
+                )
 
-        expected_switch_descriptions = {
-            "allow_cmd_overview": "普通用户可用：/fx（常用币种速览）",
-            "allow_cmd_single": "普通用户可用：/fx <单币种>（如 /fx 日汇）",
-            "allow_cmd_multi": "普通用户可用：/fx <多币种>（如 /fx 日汇 美汇）",
-            "allow_cmd_convert": "普通用户可用：/fx 金额换算（如 /fx 10000 日汇）",
-            "allow_cmd_list": "普通用户可用：/fx list（币种列表）",
-            "allow_cmd_help": "普通用户可用：/fx help（使用说明）",
-            "allow_llm_tool": "普通用户可用：LLM 对话工具（query_boc_fx）",
+        expected_new_hints = {
+            "spot_output_mode": (
+                "作用于 /fx、/fx 日汇、/fx 日汇 美汇；默认本地生成竖版金融牌价卡，"
+                "缺中文字体时自动降级为纯文字。"
+            ),
+            "history_output_mode": (
+                "作用于 /fx 日汇 1w / 1m / 1y 等区间查询；单日查询固定输出简洁文字，"
+                "跨日区间默认生成本地双折线走势图。"
+            ),
+            "history_max_text_rows": (
+                "「仅文字」模式下超过该行数时自动按周/按月粒度对齐；"
+                "「自动（超行数出图）」模式下不超过该行数发文字列表、超过自动发折线图。"
+            ),
         }
-        for key, description in expected_switch_descriptions.items():
-            with self.subTest(description=key):
-                self.assertEqual(schema[key]["description"], description)
-                self.assertIn("普通用户", schema[key]["hint"])
-                self.assertIn("插件管理员", schema[key]["hint"])
-
-        self.assertIn("plugin_admin_ids", schema["allow_cmd_overview"]["hint"])
-        self.assertIn("/fx 日汇", schema["allow_cmd_single"]["hint"])
-        self.assertIn("/fx 日汇 美汇", schema["allow_cmd_multi"]["hint"])
-        self.assertIn("外币交叉换算", schema["allow_cmd_convert"]["hint"])
-        self.assertIn("/fx list", schema["allow_cmd_list"]["hint"])
-        self.assertIn(
-            "只展示其当前被允许使用的指令", schema["allow_cmd_help"]["hint"]
-        )
-        self.assertIn("query_boc_fx", schema["allow_llm_tool"]["hint"])
-        self.assertIn("移除", schema["allow_llm_tool"]["hint"])
-
+        for key, hint in expected_new_hints.items():
+            with self.subTest(new_hint=key):
+                self.assertEqual(
+                    schema["data_and_display"]["items"][key]["hint"], hint
+                )
         self.assertEqual(
-            schema["currency_scope"].get("options"),
+            schema["data_and_display"]["items"]["spot_output_mode"].get("options"),
+            ["仅图片", "仅文字", "文字 + 图片"],
+        )
+        self.assertEqual(
+            schema["data_and_display"]["items"]["history_output_mode"].get("options"),
+            ["仅图片", "仅文字", "自动（超行数出图）", "文字 + 图片"],
+        )
+        self.assertEqual(
+            schema["network_and_cache"]["items"]["history_max_days"]["hint"],
+            "限制单次历史查询的最大天数（默认 730 天即 2 年，范围 7–3650），"
+            "防止超长跨度翻页过慢。",
+        )
+        self.assertEqual(
+            schema["network_and_cache"]["items"]["enable_history_cache"]["hint"],
+            "开启后将已查询过的过去日期牌价缓存在插件数据目录，二次查询免重复请求；"
+            "仅按需写入，无后台任务。",
+        )
+        self.assertEqual(
+            schema["data_and_display"]["items"]["currency_scope"].get("options"),
             ["全部 45 币种", "仅常用币种列表"],
         )
-        self.assertEqual(schema["plugin_admin_ids"]["default"], [])
         self.assertEqual(
-            schema["default_currencies"]["default"],
+            schema["basic"]["items"]["plugin_admin_ids"]["default"], []
+        )
+        self.assertEqual(
+            schema["basic"]["items"]["plugin_admin_ids"]["items"],
+            {"type": "string"},
+        )
+        self.assertEqual(
+            schema["data_and_display"]["items"]["default_currencies"]["default"],
             list(DEFAULT_CURRENCIES),
         )
-        self.assertEqual(schema["cache_ttl_seconds"]["default"], 60)
-        self.assertEqual(schema["request_timeout_seconds"]["default"], 10)
-        self.assertIn("插件管理员", schema["admin_only"]["hint"])
-        self.assertIn("AstrBot", schema["plugin_admin_ids"]["hint"])
-        self.assertIn("现钞参考", schema["fallback_to_cash_when_no_spot"]["hint"])
+        self.assertEqual(
+            schema["data_and_display"]["items"]["default_currencies"]["items"],
+            {"type": "string"},
+        )
+        self.assertIn("AstrBot", schema["basic"]["items"]["plugin_admin_ids"]["hint"])
+        self.assertIn(
+            "现钞参考",
+            schema["data_and_display"]["items"]["fallback_to_cash_when_no_spot"][
+                "hint"
+            ],
+        )
+
+    def test_main_and_schema_remove_legacy_ui_prefix_and_llm_switch(self) -> None:
+        files = {
+            "main.py": (ROOT / "main.py").read_text(encoding="utf-8"),
+            "_conf_schema.json": (ROOT / "_conf_schema.json").read_text(
+                encoding="utf-8"
+            ),
+        }
+        for name, text in files.items():
+            with self.subTest(file=name):
+                self.assertNotIn("allow_llm_tool", text)
+                self.assertNotIn("普通用户可用：", text)
+                self.assertNotIn("普通用户可用", text)
+        self.assertIn("指令开关", files["main.py"])
+
+    def test_readme_thanks_and_version(self) -> None:
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("0.6.0", readme)
+        self.assertIn("配置说明（21 项）", readme)
+        for keyword in (
+            "致谢",
+            "Pillow",
+            "MIT-CMU",
+            "iownmmiku/astrbot_plugin_closure_garrison",
+            "独立原创",
+            "中国银行",
+            "新浪财经",
+            "AstrBot",
+            "FX战士久留美",
+            "福贺久留美",
+            "非商业",
+            "数据来源：中国银行历史牌价（新浪财经归档），仅供参考",
+        ):
+            with self.subTest(keyword=keyword):
+                self.assertIn(keyword, readme)
+        self.assertNotIn("allow_llm_tool", readme)
+        self.assertNotIn("普通用户可用", readme)
 
     def test_requirements_and_gitignore(self) -> None:
         requirements = [
@@ -2156,7 +3855,9 @@ class StaticReleaseChecksTest(unittest.TestCase):
             for line in (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
             if line.strip() and not line.strip().startswith("#")
         ]
-        self.assertEqual(requirements, ["httpx>=0.24.0"])
+        self.assertEqual(
+            requirements, ["httpx>=0.24.0", "Pillow>=10.0.0"]
+        )
 
         gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
         for pattern in (
@@ -2206,17 +3907,30 @@ class StaticReleaseChecksTest(unittest.TestCase):
         schema = json.loads(
             (ROOT / "_conf_schema.json").read_text(encoding="utf-8")
         )
-        self.assertEqual(schema["plugin_admin_ids"]["default"], [])
+        self.assertEqual(
+            schema["basic"]["items"]["plugin_admin_ids"]["default"], []
+        )
 
     def test_main_registers_single_public_command_and_single_tool(self) -> None:
         source = (ROOT / "main.py").read_text(encoding="utf-8")
         self.assertNotIn("PermissionType", source)
-        self.assertNotIn("system_prompt", source)
-        self.assertNotIn("create_task", source)
-        self.assertNotIn("system_prompt", (ROOT / "boc_client.py").read_text(encoding="utf-8"))
-        self.assertNotIn(
-            "create_task", (ROOT / "boc_client.py").read_text(encoding="utf-8")
-        )
+        production_sources = {
+            "main.py": source,
+            "boc_client.py": (ROOT / "boc_client.py").read_text(encoding="utf-8"),
+            "history_client.py": (ROOT / "history_client.py").read_text(
+                encoding="utf-8"
+            ),
+            "chart_renderer.py": (ROOT / "chart_renderer.py").read_text(
+                encoding="utf-8"
+            ),
+        }
+        for name, text in production_sources.items():
+            with self.subTest(file=name):
+                self.assertNotIn("create_task", text)
+                self.assertNotIn("system_prompt", text)
+                self.assertNotIn("mkdtemp", text)
+        self.assertNotIn("PermissionType", production_sources["history_client.py"])
+        self.assertNotIn("PermissionType", production_sources["chart_renderer.py"])
 
         tree = ast.parse(source)
         commands: list[tuple[str, bool]] = []

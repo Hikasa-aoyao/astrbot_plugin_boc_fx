@@ -1,119 +1,188 @@
 {
-  "enabled": {
-    "description": "启用插件总开关",
-    "type": "bool",
-    "default": true,
-    "hint": "关闭后 /fx 指令与 query_boc_fx 工具均不可用：指令会提示插件未启用，LLM 请求前也会移除该工具。"
-  },
-  "admin_only": {
-    "description": "仅插件管理员可触发",
-    "type": "bool",
-    "default": false,
-    "hint": "关闭时全员可触发；开启后仅 AstrBot 原生管理员及下方额外插件管理员可触发 /fx 指令与 LLM 工具。"
-  },
-  "plugin_admin_ids": {
-    "description": "额外插件管理员 ID 列表",
-    "type": "list",
+  "basic": {
+    "description": "基础与权限",
+    "type": "object",
+    "hint": "插件总开关与插件管理员范围；AstrBot 原生管理员默认自动拥有本插件管理员权限。",
     "items": {
-      "type": "string"
-    },
-    "default": [],
-    "hint": "填写额外的插件管理员 ID（如 QQ 号），每项一个。AstrBot 原生管理员默认自动拥有本插件管理员权限，无需重复填写；可在此添加非 AstrBot 全局管理员作为本插件管理员，实现独立白名单而不越权调用其他插件。"
+      "enabled": {
+        "description": "启用插件总开关",
+        "type": "bool",
+        "default": true,
+        "hint": "关闭后 /fx 指令与 query_boc_fx 工具均不可用：指令会提示插件未启用，LLM 请求前也会移除该工具。"
+      },
+      "admin_only": {
+        "description": "仅插件管理员可触发",
+        "type": "bool",
+        "default": false,
+        "hint": "关闭时全员可触发；开启后仅 AstrBot 原生管理员及本分组中的额外插件管理员可触发 /fx 指令与 LLM 工具。"
+      },
+      "plugin_admin_ids": {
+        "description": "额外插件管理员 ID 列表",
+        "type": "list",
+        "items": {
+          "type": "string"
+        },
+        "default": [],
+        "hint": "填写额外的插件管理员 ID（如 QQ 号），每项一个。AstrBot 原生管理员默认自动拥有本插件管理员权限，无需重复填写；可在此添加非 AstrBot 全局管理员作为本插件管理员，实现独立白名单而不越权调用其他插件。"
+      }
+    }
   },
-  "allow_cmd_overview": {
-    "description": "普通用户可用：/fx（常用币种速览）",
-    "type": "bool",
-    "default": true,
-    "hint": "控制普通用户是否可使用无参数的 /fx 查看常用币种速览；插件管理员（AstrBot 原生管理员及 plugin_admin_ids）不受此开关影响。"
-  },
-  "allow_cmd_single": {
-    "description": "普通用户可用：/fx <单币种>（如 /fx 日汇）",
-    "type": "bool",
-    "default": true,
-    "hint": "控制普通用户是否可查询单个币种牌价（如 /fx 日汇、/fx usd）；插件管理员不受此开关影响。"
-  },
-  "allow_cmd_multi": {
-    "description": "普通用户可用：/fx <多币种>（如 /fx 日汇 美汇）",
-    "type": "bool",
-    "default": true,
-    "hint": "控制普通用户是否可一次查询多个币种（如 /fx 日汇 美汇）；插件管理员不受此开关影响。"
-  },
-  "allow_cmd_convert": {
-    "description": "普通用户可用：/fx 金额换算（如 /fx 10000 日汇）",
-    "type": "bool",
-    "default": true,
-    "hint": "控制普通用户是否可使用金额换算（外币兑人民币、人民币购汇、外币交叉换算）；插件管理员不受此开关影响。"
-  },
-  "allow_cmd_list": {
-    "description": "普通用户可用：/fx list（币种列表）",
-    "type": "bool",
-    "default": true,
-    "hint": "控制普通用户是否可使用 /fx list 查看支持的币种列表；插件管理员不受此开关影响。"
-  },
-  "allow_cmd_help": {
-    "description": "普通用户可用：/fx help（使用说明）",
-    "type": "bool",
-    "default": true,
-    "hint": "控制普通用户是否可使用 /fx help 查看使用说明；普通用户看到的帮助页会自动只展示其当前被允许使用的指令；插件管理员不受此开关影响。"
-  },
-  "allow_llm_tool": {
-    "description": "普通用户可用：LLM 对话工具（query_boc_fx）",
-    "type": "bool",
-    "default": true,
-    "hint": "控制普通用户在自然语言对话中是否允许大模型调用 query_boc_fx；关闭后普通用户对话前会自动移除该工具；插件管理员不受此开关影响。"
-  },
-  "currency_scope": {
-    "description": "可查询币种范围",
-    "type": "string",
-    "options": [
-      "全部 45 币种",
-      "仅常用币种列表"
-    ],
-    "default": "全部 45 币种",
-    "hint": "选择「全部 45 币种」时可查询中行全部挂牌币种；选择「仅常用币种列表」时仅允许查询下方「默认常用币种列表」中的币种，适用于只关心主流币种的场景。"
-  },
-  "default_currencies": {
-    "description": "默认常用币种列表",
-    "type": "list",
+  "command_switches": {
+    "description": "指令开关",
+    "type": "object",
+    "hint": "控制 /fx 各类用法是否开放；插件管理员（AstrBot 原生管理员及额外插件管理员）不受以下开关影响。",
     "items": {
-      "type": "string"
-    },
-    "default": [
-      "JPY",
-      "USD",
-      "EUR",
-      "HKD",
-      "GBP",
-      "AUD",
-      "CAD",
-      "SGD",
-      "CHF",
-      "KRW"
-    ],
-    "hint": "填写币种代码（如 JPY、USD）或中文名，每项一个。用于 /fx 无参数速览，以及在「仅常用币种列表」模式下作为可查询范围；留空时恢复为内置的 10 个常用币种。"
+      "overview": {
+        "description": "/fx（常用币种速览）",
+        "type": "bool",
+        "default": true,
+        "hint": "无参数触发 /fx 查看常用币种速览。"
+      },
+      "single": {
+        "description": "/fx <单币种>（如 /fx 日汇）",
+        "type": "bool",
+        "default": true,
+        "hint": "查询单个币种牌价，如 /fx 日汇、/fx usd。"
+      },
+      "multi": {
+        "description": "/fx <多币种>（如 /fx 日汇 美汇）",
+        "type": "bool",
+        "default": true,
+        "hint": "一次查询多个币种的牌价速览。"
+      },
+      "convert": {
+        "description": "/fx 金额换算（如 /fx 10000 日汇）",
+        "type": "bool",
+        "default": true,
+        "hint": "外币兑人民币、人民币购汇及外币交叉换算。"
+      },
+      "list": {
+        "description": "/fx list（币种列表）",
+        "type": "bool",
+        "default": true,
+        "hint": "查看当前可查询的币种列表。"
+      },
+      "help": {
+        "description": "/fx help（使用说明）",
+        "type": "bool",
+        "default": true,
+        "hint": "查看指令说明；非管理员仅展示当前开启的指令用法。"
+      },
+      "history": {
+        "description": "/fx 历史与走势（如 /fx 日汇 1w）",
+        "type": "bool",
+        "default": true,
+        "hint": "查询历史日期或时间跨度牌价，如 /fx 日汇 1w、/fx 日汇 1m、/fx 日汇 2026-12-01。"
+      }
+    }
   },
-  "include_cash_and_middle": {
-    "description": "同时展示现钞价与中行折算价",
-    "type": "bool",
-    "default": false,
-    "hint": "默认关闭，仅展示银行现汇买入价与现汇卖出价；开启后会额外展示现钞买入价、现钞卖出价与中行折算价。"
+  "data_and_display": {
+    "description": "数据与展示",
+    "type": "object",
+    "hint": "控制可查询的币种范围与牌价展示口径。",
+    "items": {
+      "currency_scope": {
+        "description": "可查询币种范围",
+        "type": "string",
+        "options": [
+          "全部 45 币种",
+          "仅常用币种列表"
+        ],
+        "default": "全部 45 币种",
+        "hint": "选择「全部 45 币种」时可查询中行全部挂牌币种；选择「仅常用币种列表」时仅允许查询本分组「默认常用币种列表」中的币种，适用于只关心主流币种的场景。"
+      },
+      "default_currencies": {
+        "description": "默认常用币种列表",
+        "type": "list",
+        "items": {
+          "type": "string"
+        },
+        "default": [
+          "JPY",
+          "USD",
+          "EUR",
+          "HKD",
+          "GBP",
+          "AUD",
+          "CAD",
+          "SGD",
+          "CHF",
+          "KRW"
+        ],
+        "hint": "填写币种代码（如 JPY、USD）或中文名，每项一个。用于 /fx 无参数速览，以及在「仅常用币种列表」模式下作为可查询范围；留空时恢复为内置的 10 个常用币种。"
+      },
+      "include_cash_and_middle": {
+        "description": "同时展示现钞价与中行折算价",
+        "type": "bool",
+        "default": false,
+        "hint": "默认关闭，仅展示银行现汇买入价与现汇卖出价；开启后会额外展示现钞买入价、现钞卖出价与中行折算价。"
+      },
+      "fallback_to_cash_when_no_spot": {
+        "description": "无现汇牌价时附注现钞参考",
+        "type": "bool",
+        "default": true,
+        "hint": "开启后，新台币、越南盾等中行仅报现钞价的币种会显式标注「中行无现汇牌价，以下为现钞参考」并展示现钞参考价；换算时也会标明按现钞参考价计算，绝不冒充现汇价。关闭后仅提示无现汇牌价，拒绝按现汇口径或现钞参考价混算。"
+      },
+      "spot_output_mode": {
+        "description": "实时牌价输出形式",
+        "type": "string",
+        "options": [
+          "仅图片",
+          "仅文字",
+          "文字 + 图片"
+        ],
+        "default": "仅图片",
+        "hint": "作用于 /fx、/fx 日汇、/fx 日汇 美汇；默认本地生成竖版金融牌价卡，缺中文字体时自动降级为纯文字。"
+      },
+      "history_output_mode": {
+        "description": "历史牌价输出形式",
+        "type": "string",
+        "options": [
+          "仅图片",
+          "仅文字",
+          "自动（超行数出图）",
+          "文字 + 图片"
+        ],
+        "default": "仅图片",
+        "hint": "作用于 /fx 日汇 1w / 1m / 1y 等区间查询；单日查询固定输出简洁文字，跨日区间默认生成本地双折线走势图。"
+      },
+      "history_max_text_rows": {
+        "description": "历史纯文字最大行数",
+        "type": "int",
+        "default": 30,
+        "hint": "「仅文字」模式下超过该行数时自动按周/按月粒度对齐；「自动（超行数出图）」模式下不超过该行数发文字列表、超过自动发折线图。"
+      }
+    }
   },
-  "fallback_to_cash_when_no_spot": {
-    "description": "无现汇牌价时附注现钞参考",
-    "type": "bool",
-    "default": true,
-    "hint": "开启后，新台币、越南盾等中行仅报现钞价的币种会显式标注「中行无现汇牌价，以下为现钞参考」并展示现钞参考价；换算时也会标明按现钞参考价计算，绝不冒充现汇价。关闭后仅提示无现汇牌价，拒绝按现汇口径或现钞参考价混算。"
-  },
-  "cache_ttl_seconds": {
-    "description": "内存缓存时长（秒）",
-    "type": "int",
-    "default": 60,
-    "hint": "同一缓存有效期内重复查询直接复用内存中的牌价，避免频繁请求中行官网。实时抓取失败时会自动回退最近一次成功缓存并标注数据时间；设为 0 表示每次查询都重新抓取。"
-  },
-  "request_timeout_seconds": {
-    "description": "请求中行官网超时（秒）",
-    "type": "int",
-    "default": 10,
-    "hint": "单次请求中国银行官网的最长等待秒数，建议 5–20 秒。超时或网络异常时会尝试回退最近一次成功缓存。"
+  "network_and_cache": {
+    "description": "网络与缓存",
+    "type": "object",
+    "hint": "控制中行官网请求超时与内存缓存时长；实时抓取失败时自动回退最近一次成功缓存。",
+    "items": {
+      "cache_ttl_seconds": {
+        "description": "内存缓存时长（秒）",
+        "type": "int",
+        "default": 60,
+        "hint": "同一缓存有效期内重复查询直接复用内存中的牌价，避免频繁请求中行官网。实时抓取失败时会自动回退最近一次成功缓存并标注数据时间；设为 0 表示每次查询都重新抓取。"
+      },
+      "request_timeout_seconds": {
+        "description": "请求中行官网超时（秒）",
+        "type": "int",
+        "default": 10,
+        "hint": "单次请求中国银行官网的最长等待秒数，建议 5–20 秒。超时或网络异常时会尝试回退最近一次成功缓存。"
+      },
+      "history_max_days": {
+        "description": "历史查询最大跨度（天）",
+        "type": "int",
+        "default": 730,
+        "hint": "限制单次历史查询的最大天数（默认 730 天即 2 年，范围 7–3650），防止超长跨度翻页过慢。"
+      },
+      "enable_history_cache": {
+        "description": "启用历史牌价本地缓存",
+        "type": "bool",
+        "default": true,
+        "hint": "开启后将已查询过的过去日期牌价缓存在插件数据目录，二次查询免重复请求；仅按需写入，无后台任务。"
+      }
+    }
   }
 }
