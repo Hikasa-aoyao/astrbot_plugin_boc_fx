@@ -20,6 +20,48 @@
     "default": [],
     "hint": "填写额外的插件管理员 ID（如 QQ 号），每项一个。AstrBot 原生管理员默认自动拥有本插件管理员权限，无需重复填写；可在此添加非 AstrBot 全局管理员作为本插件管理员，实现独立白名单而不越权调用其他插件。"
   },
+  "allow_cmd_overview": {
+    "description": "普通用户可用：/fx（常用币种速览）",
+    "type": "bool",
+    "default": true,
+    "hint": "控制普通用户是否可使用无参数的 /fx 查看常用币种速览；插件管理员（AstrBot 原生管理员及 plugin_admin_ids）不受此开关影响。"
+  },
+  "allow_cmd_single": {
+    "description": "普通用户可用：/fx <单币种>（如 /fx 日汇）",
+    "type": "bool",
+    "default": true,
+    "hint": "控制普通用户是否可查询单个币种牌价（如 /fx 日汇、/fx usd）；插件管理员不受此开关影响。"
+  },
+  "allow_cmd_multi": {
+    "description": "普通用户可用：/fx <多币种>（如 /fx 日汇 美汇）",
+    "type": "bool",
+    "default": true,
+    "hint": "控制普通用户是否可一次查询多个币种（如 /fx 日汇 美汇）；插件管理员不受此开关影响。"
+  },
+  "allow_cmd_convert": {
+    "description": "普通用户可用：/fx 金额换算（如 /fx 10000 日汇）",
+    "type": "bool",
+    "default": true,
+    "hint": "控制普通用户是否可使用金额换算（外币兑人民币、人民币购汇、外币交叉换算）；插件管理员不受此开关影响。"
+  },
+  "allow_cmd_list": {
+    "description": "普通用户可用：/fx list（币种列表）",
+    "type": "bool",
+    "default": true,
+    "hint": "控制普通用户是否可使用 /fx list 查看支持的币种列表；插件管理员不受此开关影响。"
+  },
+  "allow_cmd_help": {
+    "description": "普通用户可用：/fx help（使用说明）",
+    "type": "bool",
+    "default": true,
+    "hint": "控制普通用户是否可使用 /fx help 查看使用说明；普通用户看到的帮助页会自动只展示其当前被允许使用的指令；插件管理员不受此开关影响。"
+  },
+  "allow_llm_tool": {
+    "description": "普通用户可用：LLM 对话工具（query_boc_fx）",
+    "type": "bool",
+    "default": true,
+    "hint": "控制普通用户在自然语言对话中是否允许大模型调用 query_boc_fx；关闭后普通用户对话前会自动移除该工具；插件管理员不受此开关影响。"
+  },
   "currency_scope": {
     "description": "可查询币种范围",
     "type": "string",

@@ -51,6 +51,14 @@ DEFAULT_SCOPE = FULL_SCOPE
 
 HELP_COMMANDS = frozenset({"help", "帮助", "-h", "--help", "?", "？"})
 LIST_COMMANDS = frozenset({"list", "列表", "币种", "币种列表", "ls"})
+FX_SWITCH_LABELS = {
+    "allow_cmd_overview": "/fx 常用币种速览",
+    "allow_cmd_single": "/fx 单币种查询",
+    "allow_cmd_multi": "/fx 多币种查询",
+    "allow_cmd_convert": "/fx 金额换算",
+    "allow_cmd_list": "/fx list 币种列表",
+    "allow_cmd_help": "/fx help 使用说明",
+}
 CONNECTORS = frozenset(
     {"to", "in", "->", "→", "=>", "兑", "换", "换成", "换算", "转", "转成", "到"}
 )
@@ -133,6 +141,9 @@ class Main(star.Star):
 
     def _admin_only(self) -> bool:
         return bool(self._config_value("admin_only", False))
+
+    def _allow_switch(self, key: str) -> bool:
+        return bool(self._config_value(key, True))
 
     def _include_cash_and_middle(self) -> bool:
         return bool(self._config_value("include_cash_and_middle", False))
@@ -227,21 +238,55 @@ class Main(star.Star):
             return "权限不足：当前仅限插件管理员使用 /fx。"
         return None
 
+    def _fx_switch_denial(
+        self, event: AstrMessageEvent | None, key: str
+    ) -> str | None:
+        if self._is_plugin_admin(event):
+            return None
+        if self._allow_switch(key):
+            return None
+        label = FX_SWITCH_LABELS[key]
+        message = f"权限不足：当前未向普通用户开放「{label}」指令，仅插件管理员可用。"
+        if key != "allow_cmd_help" and self._allow_switch("allow_cmd_help"):
+            message += "\n发送 /fx help 查看当前可用的用法。"
+        return message
+
+    def _help_available(self, event: AstrMessageEvent | None) -> bool:
+        if event is None:
+            return True
+        return self._is_plugin_admin(event) or self._allow_switch("allow_cmd_help")
+
+    def _list_available(self, event: AstrMessageEvent | None) -> bool:
+        if event is None:
+            return True
+        return self._is_plugin_admin(event) or self._allow_switch("allow_cmd_list")
+
+    def _llm_tool_allowed(self, event: AstrMessageEvent | None) -> bool:
+        if not self._is_enabled():
+            return False
+        if self._is_plugin_admin(event):
+            return True
+        if self._admin_only():
+            return False
+        return self._allow_switch("allow_llm_tool")
+
     def _llm_gate(self, event: AstrMessageEvent | None) -> str | None:
         if not self._is_enabled():
             return "中国银行外汇牌价插件未启用，暂时无法查询牌价。"
-        if self._admin_only() and not self._is_plugin_admin(event):
+        if self._is_plugin_admin(event):
+            return None
+        if self._admin_only():
             return "权限不足：当前仅限插件管理员使用外汇牌价查询工具。"
+        if not self._allow_switch("allow_llm_tool"):
+            return "权限不足：当前未向普通用户开放外汇牌价查询工具，仅插件管理员可用。"
         return None
 
     @filter.on_llm_request()
     async def on_llm_request_guard(
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
-        """按插件启用状态与管理员配置决定本轮是否暴露 query_boc_fx 工具。"""
-        if self._is_enabled() and not (
-            self._admin_only() and not self._is_plugin_admin(event)
-        ):
+        """按插件启用状态、管理员配置与普通用户开关决定本轮是否暴露工具。"""
+        if self._llm_tool_allowed(event):
             return
         func_tool = getattr(req, "func_tool", None)
         if func_tool is not None:
@@ -272,13 +317,23 @@ class Main(star.Star):
     # 回复构造
     # ------------------------------------------------------------------
 
-    def _unknown_currency_message(self, tokens: list[str]) -> str:
+    def _unknown_currency_message(
+        self, tokens: list[str], event: AstrMessageEvent | None = None
+    ) -> str:
         names = "、".join(dict.fromkeys(token for token in tokens if token)) or "（空）"
-        return (
-            f"无法识别的币种：{names}。\n"
-            "请使用中文名（如 日元、美元）、ISO 代码（如 JPY、USD）或常用简称（如 日汇、美汇）。\n"
-            "可发送 /fx list 查看支持的币种，或发送 /fx help 查看用法。"
-        )
+        lines = [
+            f"无法识别的币种：{names}。",
+            "请使用中文名（如 日元、美元）、ISO 代码（如 JPY、USD）或常用简称（如 日汇、美汇）。",
+        ]
+        list_available = self._list_available(event)
+        help_available = self._help_available(event)
+        if list_available and help_available:
+            lines.append("可发送 /fx list 查看支持的币种，或发送 /fx help 查看用法。")
+        elif list_available:
+            lines.append("可发送 /fx list 查看支持的币种。")
+        elif help_available:
+            lines.append("可发送 /fx help 查看用法。")
+        return "\n".join(lines)
 
     def _scope_error(self, codes: list[str]) -> str | None:
         allowed = self._scope_codes()
@@ -299,15 +354,33 @@ class Main(star.Star):
             "或把该币种加入「默认常用币种列表」。"
         )
 
-    def _build_currency_list(self) -> str:
+    def _build_currency_list(self, event: AstrMessageEvent | None = None) -> str:
         scope_codes = self._scope_codes()
         if scope_codes is None:
             codes = [info.code for info in CURRENCIES]
             lines = [f"中国银行外汇牌价 · 支持币种（共 {len(codes)} 种）"]
-            footer = (
-                "提示：查询时可使用中文名、ISO 代码或简称（如 /fx 日汇、/fx 100 美元 日元）；"
-                "发送 /fx help 查看完整用法。"
+            examples: list[str] = []
+            can_single = (
+                event is None
+                or self._is_plugin_admin(event)
+                or self._allow_switch("allow_cmd_single")
             )
+            can_convert = (
+                event is None
+                or self._is_plugin_admin(event)
+                or self._allow_switch("allow_cmd_convert")
+            )
+            if can_single:
+                examples.append("/fx 日汇")
+            if can_convert:
+                examples.append("/fx 100 美元 日元")
+            base = "提示：查询时可使用中文名、ISO 代码或简称"
+            if examples:
+                base += f"（如 {'、'.join(examples)}）"
+            if self._help_available(event):
+                footer = f"{base}；发送 /fx help 查看完整用法。"
+            else:
+                footer = f"{base}。"
         else:
             codes = scope_codes
             lines = [
@@ -324,6 +397,67 @@ class Main(star.Star):
         lines.append(footer)
         return "\n".join(lines)
 
+    def _normal_user_help_text(self) -> str:
+        overview = self._allow_switch("allow_cmd_overview")
+        single = self._allow_switch("allow_cmd_single")
+        multi = self._allow_switch("allow_cmd_multi")
+        convert = self._allow_switch("allow_cmd_convert")
+        list_cmd = self._allow_switch("allow_cmd_list")
+        if not any((overview, single, multi, convert, list_cmd)):
+            return (
+                "中国银行外汇牌价查询 · 使用说明\n\n"
+                "当前暂无可用的查询指令：普通用户可用的指令开关均已被关闭，仅插件管理员可用。\n"
+                "如需使用，请联系插件管理员调整「插件配置 → 普通用户可用」中的开关。"
+            )
+        lines = ["中国银行外汇牌价查询 · 使用说明（普通用户）", ""]
+        query_lines: list[str] = []
+        if overview:
+            query_lines.append("/fx                查看常用币种速览")
+        if single:
+            query_lines.append("/fx 日汇            查看单个币种牌价")
+        if multi:
+            query_lines.append("/fx 日汇 美汇       同时查看多个币种")
+        if list_cmd:
+            query_lines.append("/fx list           查看当前可查询的币种")
+        if query_lines:
+            lines.extend(["【查询牌价】", *query_lines, ""])
+        if convert:
+            lines.extend(
+                [
+                    "【金额换算】",
+                    "/fx 10000 日汇          日元兑人民币：同时给出结汇可得与购汇需要",
+                    "/fx 500 人民币 日汇      人民币购汇：按现汇卖出价计算可购得的外币",
+                    "/fx 100 美元 日元        外币交叉换算：先按美元现汇买入价折人民币，再按日元现汇卖出价折日元",
+                    "/fx 500 cny to jpy      支持 to / -> 连接，例如 /fx 100 usd -> jpy",
+                    "",
+                ]
+            )
+        if single or multi or convert:
+            lines.extend(
+                [
+                    "【常用简称】",
+                    "日汇=日元  美汇=美元  欧汇=欧元  港汇=港币  英汇=英镑  澳汇=澳大利亚元",
+                    "加汇=加拿大元  新汇/坡汇=新加坡元  纽汇=新西兰元  泰汇=泰国铢  韩汇=韩国元",
+                    "瑞汇=瑞士法郎  台汇=新台币  马汇=林吉特  越汇=越南盾  印汇=印度卢比",
+                    "俄汇=卢布  菲汇=菲律宾比索",
+                    "也可以直接使用中文名（日元、美元、欧元等）或 ISO 代码（JPY、USD、EUR 等）。",
+                    "",
+                ]
+            )
+        lines.append("【说明】")
+        lines.append(
+            "· 牌价单位为 100 外币兑人民币，数据来自中国银行官网，仅供参考，实际以银行成交为准。"
+        )
+        if list_cmd:
+            lines.append("· 发送 /fx list 可查看当前配置下支持的全部币种。")
+        lines.append("· 历史牌价与走势分析将在后续版本提供。")
+        return "\n".join(lines)
+
+    def _help_text_for(self, event: AstrMessageEvent | None) -> str:
+        if self._is_plugin_admin(event):
+            return HELP_TEXT
+        return self._normal_user_help_text()
+
     async def _reply_default_overview(self) -> str:
         snapshot = await self._fetch_snapshot_or_message()
         if isinstance(snapshot, str):
@@ -337,7 +471,13 @@ class Main(star.Star):
         )
         return self._append_stale_notice(text, snapshot)
 
-    async def _reply_query_tokens(self, tokens: list[str], *, title: str) -> str:
+    async def _reply_query_tokens(
+        self,
+        tokens: list[str],
+        *,
+        title: str,
+        event: AstrMessageEvent | None = None,
+    ) -> str:
         snapshot = await self._fetch_snapshot_or_message()
         if isinstance(snapshot, str):
             return snapshot
@@ -354,12 +494,16 @@ class Main(star.Star):
             elif code not in codes:
                 codes.append(code)
         if unknown:
-            return self._unknown_currency_message(unknown)
+            return self._unknown_currency_message(unknown, event)
         if cny_requested:
-            return (
-                "人民币（CNY）无需查询中行外汇牌价。如需换算，请写明金额与目标币种，"
-                "例如：/fx 500 人民币 日汇。"
-            )
+            message = "人民币（CNY）无需查询中行外汇牌价。"
+            if (
+                event is None
+                or self._is_plugin_admin(event)
+                or self._allow_switch("allow_cmd_convert")
+            ):
+                message += "如需换算，请写明金额与目标币种，例如：/fx 500 人民币 日汇。"
+            return message
         scope_error = self._scope_error(codes)
         if scope_error is not None:
             return scope_error
@@ -368,7 +512,7 @@ class Main(star.Star):
             labels = "、".join(currency_label(code, rates) for code in missing)
             return f"中行最新牌价中暂未找到：{labels}，请稍后重试。"
         if not codes:
-            return self._unknown_currency_message(tokens)
+            return self._unknown_currency_message(tokens, event)
         if len(codes) == 1:
             text = format_currency_detail(
                 rates[codes[0]],
@@ -390,6 +534,8 @@ class Main(star.Star):
         amount: Decimal,
         source_token: str,
         target_token: str | None,
+        *,
+        event: AstrMessageEvent | None = None,
     ) -> str:
         snapshot = await self._fetch_snapshot_or_message()
         if isinstance(snapshot, str):
@@ -397,13 +543,13 @@ class Main(star.Star):
         rates = snapshot.rates
         source_code = resolve_currency(source_token, rates)
         if source_code is None:
-            return self._unknown_currency_message([source_token])
+            return self._unknown_currency_message([source_token], event)
         if target_token is None:
             target_code = CNY_CODE
         else:
             target_code = resolve_currency(target_token, rates)
             if target_code is None:
-                return self._unknown_currency_message([target_token])
+                return self._unknown_currency_message([target_token], event)
         scope_error = self._scope_error(
             [code for code in (source_code, target_code) if code != CNY_CODE]
         )
@@ -445,30 +591,44 @@ class Main(star.Star):
         normalized = normalize_args_text(text)
         return [part for part in TOKEN_SPLIT_RE.split(normalized) if part]
 
+    def _help_hint_clause(self, event: AstrMessageEvent) -> str:
+        if self._help_available(event):
+            return "发送 /fx help 查看当前可用的用法。"
+        return ""
+
     async def _handle_fx_command(self, event: AstrMessageEvent) -> str:
         gate = self._command_gate(event)
         if gate is not None:
             return gate
         args_text = self._extract_command_args(event.get_message_str())
-        if not args_text:
+        raw_tokens = self._split_tokens(args_text) if args_text else []
+        if not raw_tokens:
+            denied = self._fx_switch_denial(event, "allow_cmd_overview")
+            if denied is not None:
+                return denied
             return await self._reply_default_overview()
 
-        raw_tokens = self._split_tokens(args_text)
-        if not raw_tokens:
-            return await self._reply_default_overview()
         first = raw_tokens[0].lower()
         if first in HELP_COMMANDS:
-            return HELP_TEXT
+            denied = self._fx_switch_denial(event, "allow_cmd_help")
+            if denied is not None:
+                return denied
+            return self._help_text_for(event)
         if first in LIST_COMMANDS:
-            return self._build_currency_list()
+            denied = self._fx_switch_denial(event, "allow_cmd_list")
+            if denied is not None:
+                return denied
+            return self._build_currency_list(event)
 
         tokens = [
             token for token in raw_tokens if token.lower() not in CONNECTORS
         ]
         if not tokens:
+            hint = self._help_hint_clause(event)
             return (
-                "无法识别参数。发送 /fx help 查看用法，例如：/fx 日汇、/fx 10000 日汇、"
-                "/fx 500 人民币 日汇。"
+                "无法识别参数。"
+                + hint
+                + "例如：/fx 日汇、/fx 10000 日汇、/fx 500 人民币 日汇。"
             )
 
         numeric: list[tuple[int, Decimal]] = []
@@ -476,10 +636,14 @@ class Main(star.Star):
             value = parse_amount_token(token)
             if value is not None:
                 numeric.append((index, value))
+        if numeric:
+            denied = self._fx_switch_denial(event, "allow_cmd_convert")
+            if denied is not None:
+                return denied
         if len(numeric) > 1:
             return (
                 "参数中出现了多个金额，无法识别。请只写一个金额，例如：/fx 10000 日汇。"
-                "发送 /fx help 查看用法。"
+                + self._help_hint_clause(event)
             )
         if len(numeric) == 1:
             amount_index, amount = numeric[0]
@@ -491,13 +655,14 @@ class Main(star.Star):
             if not rest:
                 return (
                     "请指定要换算的币种，例如：/fx 10000 日汇、/fx 500 人民币 日汇、"
-                    "/fx 100 美元 日元。发送 /fx help 查看用法。"
+                    "/fx 100 美元 日元。"
+                    + self._help_hint_clause(event)
                 )
             if len(rest) > 2:
                 return (
                     "参数过多，无法识别。换算格式为 /fx 金额 [源币种] [目标币种]，例如："
                     "/fx 10000 日汇、/fx 500 人民币 日汇、/fx 100 美元 日元。"
-                    "发送 /fx help 查看用法。"
+                    + self._help_hint_clause(event)
                 )
             if len(rest) == 1:
                 if resolve_currency_code(rest[0]) == CNY_CODE:
@@ -505,11 +670,20 @@ class Main(star.Star):
                         "人民币（CNY）无需换算，请指定要兑换的外币，"
                         "例如：/fx 500 人民币 日汇。"
                     )
-                return await self._reply_conversion(amount, rest[0], None)
-            return await self._reply_conversion(amount, rest[0], rest[1])
+                return await self._reply_conversion(
+                    amount, rest[0], None, event=event
+                )
+            return await self._reply_conversion(
+                amount, rest[0], rest[1], event=event
+            )
 
+        denied = self._fx_switch_denial(
+            event, "allow_cmd_single" if len(tokens) == 1 else "allow_cmd_multi"
+        )
+        if denied is not None:
+            return denied
         return await self._reply_query_tokens(
-            tokens, title="中国银行外汇牌价 · 多币种速览"
+            tokens, title="中国银行外汇牌价 · 多币种速览", event=event
         )
 
     @filter.command("fx")

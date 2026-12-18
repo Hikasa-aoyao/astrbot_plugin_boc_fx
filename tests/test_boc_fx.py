@@ -1072,7 +1072,7 @@ class PluginCommandTest(PluginTestBase):
             "fx ？",
         ):
             with self.subTest(text=text):
-                reply = await self.run_command(plugin, text)
+                reply = await self.run_command(plugin, text, admin=True)
                 self.assertEqual(reply, plugin_main.HELP_TEXT)
                 self.assertIn("/fx 10000 日汇", reply)
                 self.assertIn("日汇=日元", reply)
@@ -1187,8 +1187,14 @@ class PluginCommandTest(PluginTestBase):
         event = FakeEvent("/fx help")
         result = await plugin.fx(event)
         self.assertIsInstance(result, FakeResult)
-        self.assertEqual(result.text, plugin_main.HELP_TEXT)
-        self.assertEqual(event.results[-1].text, plugin_main.HELP_TEXT)
+        self.assertEqual(result.text, plugin._normal_user_help_text())
+        self.assertEqual(event.results[-1].text, plugin._normal_user_help_text())
+
+        admin_event = FakeEvent("/fx help", admin=True)
+        admin_result = await plugin.fx(admin_event)
+        self.assertIsInstance(admin_result, FakeResult)
+        self.assertEqual(admin_result.text, plugin_main.HELP_TEXT)
+        self.assertEqual(admin_event.results[-1].text, plugin_main.HELP_TEXT)
 
 
 # ---------------------------------------------------------------------------
@@ -1395,6 +1401,456 @@ class PluginLlmToolTest(PluginTestBase):
 
 
 # ---------------------------------------------------------------------------
+# 分指令细粒度开关
+# ---------------------------------------------------------------------------
+
+ADMIN_WHITELIST_ID = "plugin-admin-a"
+NATIVE_ADMIN_ID = "astrbot-admin-1"
+
+SWITCH_COMMAND_CASES = {
+    "allow_cmd_overview": ["/fx", "fx", "/fx   "],
+    "allow_cmd_single": ["/fx 日汇", "fx 日元", "fx USD"],
+    "allow_cmd_multi": ["/fx 日汇 美汇", "fx 美元 欧元"],
+    "allow_cmd_convert": [
+        "/fx 10000 日汇",
+        "/fx 500 人民币 日汇",
+        "/fx 100 usd jpy",
+        "fx 日汇 10000",
+    ],
+    "allow_cmd_list": ["/fx list", "/fx 列表", "fx ls"],
+    "allow_cmd_help": [
+        "/fx help",
+        "/fx 帮助",
+        "fx -h",
+        "fx --help",
+        "fx ?",
+    ],
+}
+
+SWITCH_OTHER_COMMANDS = {
+    "allow_cmd_overview": [
+        ("fx 日汇", "中国银行外汇牌价 · 日元 (JPY)"),
+        ("fx 日汇 美汇", "多币种速览"),
+        ("fx 10000 日汇", "415.03 人民币 (CNY)"),
+        ("fx list", "共 45 种"),
+        ("fx help", "/fx 10000 日汇"),
+    ],
+    "allow_cmd_single": [
+        ("fx", "常用币种速览"),
+        ("fx 日汇 美汇", "多币种速览"),
+        ("fx 10000 日汇", "415.03 人民币 (CNY)"),
+        ("fx list", "共 45 种"),
+        ("fx help", "/fx 10000 日汇"),
+    ],
+    "allow_cmd_multi": [
+        ("fx", "常用币种速览"),
+        ("fx 日汇", "中国银行外汇牌价 · 日元 (JPY)"),
+        ("fx 10000 日汇", "415.03 人民币 (CNY)"),
+        ("fx list", "共 45 种"),
+        ("fx help", "/fx 10000 日汇"),
+    ],
+    "allow_cmd_convert": [
+        ("fx", "常用币种速览"),
+        ("fx 日汇", "中国银行外汇牌价 · 日元 (JPY)"),
+        ("fx 日汇 美汇", "多币种速览"),
+        ("fx list", "共 45 种"),
+        ("fx help", "/fx 日汇"),
+    ],
+    "allow_cmd_list": [
+        ("fx", "常用币种速览"),
+        ("fx 日汇", "中国银行外汇牌价 · 日元 (JPY)"),
+        ("fx 日汇 美汇", "多币种速览"),
+        ("fx 10000 日汇", "415.03 人民币 (CNY)"),
+        ("fx help", "/fx 10000 日汇"),
+    ],
+    "allow_cmd_help": [
+        ("fx", "常用币种速览"),
+        ("fx 日汇", "中国银行外汇牌价 · 日元 (JPY)"),
+        ("fx 日汇 美汇", "多币种速览"),
+        ("fx 10000 日汇", "415.03 人民币 (CNY)"),
+        ("fx list", "共 45 种"),
+    ],
+}
+
+SWITCH_ADMIN_CASES = {
+    "allow_cmd_overview": ("/fx", "常用币种速览", 1),
+    "allow_cmd_single": ("/fx 日汇", "中国银行外汇牌价 · 日元 (JPY)", 1),
+    "allow_cmd_multi": ("/fx 日汇 美汇", "多币种速览", 1),
+    "allow_cmd_convert": ("/fx 10000 日汇", "415.03 人民币 (CNY)", 1),
+    "allow_cmd_list": ("/fx list", "共 45 种", 0),
+    "allow_cmd_help": ("/fx help", None, 0),
+}
+
+
+class PluginFineGrainedSwitchTest(PluginTestBase):
+    async def test_each_switch_blocks_normal_user_without_network(self) -> None:
+        for key, texts in SWITCH_COMMAND_CASES.items():
+            for text in texts:
+                with self.subTest(switch=key, text=text):
+                    plugin, source, _ = self.build_plugin({key: False})
+                    reply = await self.run_command(plugin, text)
+                    self.assertIn("权限不足", reply)
+                    self.assertIn("普通用户", reply)
+                    self.assertIn("仅插件管理员可用", reply)
+                    self.assertEqual(source.calls, 0)
+                    if key == "allow_cmd_help":
+                        self.assertNotIn("发送 /fx help", reply)
+                    else:
+                        self.assertIn("发送 /fx help 查看当前可用的用法。", reply)
+
+    async def test_each_switch_keeps_other_commands_working(self) -> None:
+        for key, cases in SWITCH_OTHER_COMMANDS.items():
+            for text, needle in cases:
+                with self.subTest(switch=key, text=text):
+                    plugin, _, _ = self.build_plugin({key: False})
+                    reply = await self.run_command(plugin, text)
+                    self.assertNotIn("权限不足", reply)
+                    self.assertIn(needle, reply)
+                    if key == "allow_cmd_help" and text == "fx list":
+                        self.assertNotIn("/fx help", reply)
+
+    async def test_admin_roles_bypass_all_switches(self) -> None:
+        roles = [
+            ("native", NATIVE_ADMIN_ID, True),
+            ("whitelist", ADMIN_WHITELIST_ID, False),
+        ]
+        for key, (text, needle, expected_calls) in SWITCH_ADMIN_CASES.items():
+            for role, sender_id, admin in roles:
+                with self.subTest(switch=key, role=role):
+                    plugin, source, _ = self.build_plugin(
+                        {key: False, "plugin_admin_ids": [ADMIN_WHITELIST_ID]}
+                    )
+                    reply = await self.run_command(
+                        plugin, text, sender_id=sender_id, admin=admin
+                    )
+                    self.assertNotIn("权限不足", reply)
+                    if needle is None:
+                        self.assertEqual(reply, plugin_main.HELP_TEXT)
+                    else:
+                        self.assertIn(needle, reply)
+                    self.assertEqual(source.calls, expected_calls)
+
+    async def test_allow_cmd_help_false_removes_help_guidance(self) -> None:
+        plugin, source, _ = self.build_plugin(
+            {"allow_cmd_single": False, "allow_cmd_help": False}
+        )
+        reply = await self.run_command(plugin, "fx 日汇")
+        self.assertIn("权限不足", reply)
+        self.assertIn("仅插件管理员可用", reply)
+        self.assertNotIn("/fx help", reply)
+        self.assertEqual(source.calls, 0)
+
+        plugin, source, _ = self.build_plugin(
+            {"allow_cmd_single": False, "allow_cmd_help": True}
+        )
+        reply = await self.run_command(plugin, "fx 日汇")
+        self.assertIn("发送 /fx help 查看当前可用的用法。", reply)
+        self.assertEqual(source.calls, 0)
+
+        plugin, source, _ = self.build_plugin({"allow_cmd_help": False})
+        invalid_currency = await self.run_command(plugin, "fx 10000")
+        self.assertIn("请指定要换算的币种", invalid_currency)
+        self.assertNotIn("/fx help", invalid_currency)
+        invalid_token = await self.run_command(plugin, "fx to")
+        self.assertIn("无法识别参数", invalid_token)
+        self.assertNotIn("/fx help", invalid_token)
+        self.assertEqual(source.calls, 0)
+
+        plugin, source, _ = self.build_plugin({"allow_cmd_help": False})
+        unknown = await self.run_command(plugin, "fx 火星币")
+        self.assertIn("无法识别的币种：火星币", unknown)
+        self.assertIn("/fx list", unknown)
+        self.assertNotIn("/fx help", unknown)
+        self.assertEqual(source.calls, 1)
+
+        plugin, source, _ = self.build_plugin(
+            {"allow_cmd_help": False, "allow_cmd_list": False}
+        )
+        unknown = await self.run_command(plugin, "fx 火星币")
+        self.assertIn("无法识别的币种：火星币", unknown)
+        self.assertNotIn("/fx list", unknown)
+        self.assertNotIn("/fx help", unknown)
+        self.assertEqual(source.calls, 1)
+
+        plugin, source, _ = self.build_plugin(
+            {"allow_cmd_help": False, "allow_cmd_list": False}
+        )
+        denied_list = await self.run_command(plugin, "fx list")
+        self.assertIn("权限不足", denied_list)
+        self.assertNotIn("/fx help", denied_list)
+        self.assertEqual(source.calls, 0)
+
+        plugin, source, _ = self.build_plugin(
+            {
+                "allow_cmd_help": False,
+                "allow_cmd_list": False,
+                "allow_cmd_convert": False,
+            }
+        )
+        cny = await self.run_command(plugin, "fx 人民币")
+        self.assertIn("人民币（CNY）无需查询中行外汇牌价", cny)
+        self.assertNotIn("如需换算", cny)
+        self.assertNotIn("/fx help", cny)
+        self.assertEqual(source.calls, 1)
+
+    async def test_dynamic_help_for_normal_users(self) -> None:
+        single_only = {
+            "allow_cmd_overview": False,
+            "allow_cmd_single": True,
+            "allow_cmd_multi": False,
+            "allow_cmd_convert": False,
+            "allow_cmd_list": False,
+            "allow_cmd_help": True,
+            "plugin_admin_ids": [ADMIN_WHITELIST_ID],
+        }
+        plugin, source, _ = self.build_plugin(single_only)
+        reply = await self.run_command(plugin, "fx help")
+        self.assertNotEqual(reply, plugin_main.HELP_TEXT)
+        self.assertIn("使用说明（普通用户）", reply)
+        self.assertIn("/fx 日汇", reply)
+        self.assertIn("查看单个币种牌价", reply)
+        self.assertIn("日汇=日元", reply)
+        self.assertIn("历史牌价与走势分析", reply)
+        self.assertNotIn("常用币种速览", reply)
+        self.assertNotIn("多币种", reply)
+        self.assertNotIn("金额换算", reply)
+        self.assertNotIn("/fx list", reply)
+        self.assertNotIn("/fx 10000 日汇", reply)
+        self.assertNotIn("/fx 500 人民币 日汇", reply)
+        self.assertEqual(source.calls, 0)
+
+        for text in ("/fx help", "fx 帮助", "fx -h", "fx --help", "fx ?", "fx ？"):
+            with self.subTest(text=text):
+                self.assertEqual(await self.run_command(plugin, text), reply)
+
+        for role, sender_id, admin in (
+            ("native", NATIVE_ADMIN_ID, True),
+            ("whitelist", ADMIN_WHITELIST_ID, False),
+        ):
+            with self.subTest(role=role):
+                admin_plugin, _, _ = self.build_plugin(single_only)
+                admin_reply = await self.run_command(
+                    admin_plugin, "fx help", sender_id=sender_id, admin=admin
+                )
+                self.assertEqual(admin_reply, plugin_main.HELP_TEXT)
+                self.assertIn("/fx 日汇 美汇", admin_reply)
+                self.assertIn("/fx list", admin_reply)
+                self.assertIn("/fx 10000 日汇", admin_reply)
+
+        all_on, _, _ = self.build_plugin()
+        all_on_reply = await self.run_command(all_on, "fx help")
+        for needle in (
+            "/fx 日汇",
+            "查看单个币种牌价",
+            "/fx 日汇 美汇",
+            "/fx 10000 日汇",
+            "/fx 500 人民币 日汇",
+            "/fx list",
+            "日汇=日元",
+            "历史牌价与走势分析",
+        ):
+            self.assertIn(needle, all_on_reply)
+
+        combinations = [
+            (
+                "overview",
+                {
+                    "allow_cmd_single": False,
+                    "allow_cmd_multi": False,
+                    "allow_cmd_convert": False,
+                    "allow_cmd_list": False,
+                },
+                ["常用币种速览"],
+                ["查看单个币种牌价", "多币种", "金额换算", "/fx list", "日汇=日元"],
+            ),
+            (
+                "multi",
+                {
+                    "allow_cmd_overview": False,
+                    "allow_cmd_single": False,
+                    "allow_cmd_convert": False,
+                    "allow_cmd_list": False,
+                },
+                ["/fx 日汇 美汇", "查看多个币种", "日汇=日元"],
+                ["常用币种速览", "查看单个币种牌价", "金额换算", "/fx list"],
+            ),
+            (
+                "convert",
+                {
+                    "allow_cmd_overview": False,
+                    "allow_cmd_single": False,
+                    "allow_cmd_multi": False,
+                    "allow_cmd_list": False,
+                },
+                ["金额换算", "/fx 10000 日汇", "/fx 500 人民币 日汇", "日汇=日元"],
+                ["常用币种速览", "多币种", "查看单个币种牌价", "/fx list"],
+            ),
+            (
+                "list",
+                {
+                    "allow_cmd_overview": False,
+                    "allow_cmd_single": False,
+                    "allow_cmd_multi": False,
+                    "allow_cmd_convert": False,
+                },
+                ["/fx list", "查看当前可查询的币种"],
+                [
+                    "常用币种速览",
+                    "查看单个币种牌价",
+                    "多币种",
+                    "金额换算",
+                    "日汇=日元",
+                ],
+            ),
+        ]
+        for label, config, present, absent in combinations:
+            with self.subTest(combination=label):
+                combo_plugin, combo_source, _ = self.build_plugin(config)
+                combo_reply = await self.run_command(combo_plugin, "fx help")
+                for needle in present:
+                    self.assertIn(needle, combo_reply)
+                for needle in absent:
+                    self.assertNotIn(needle, combo_reply)
+                self.assertEqual(combo_source.calls, 0)
+
+    async def test_all_non_help_switches_off_friendly_help(self) -> None:
+        config = {
+            "allow_cmd_overview": False,
+            "allow_cmd_single": False,
+            "allow_cmd_multi": False,
+            "allow_cmd_convert": False,
+            "allow_cmd_list": False,
+            "allow_cmd_help": True,
+            "plugin_admin_ids": [ADMIN_WHITELIST_ID],
+        }
+        plugin, source, _ = self.build_plugin(config)
+        reply = await self.run_command(plugin, "fx help")
+        self.assertIn("暂无可用的查询指令", reply)
+        self.assertIn("仅插件管理员可用", reply)
+        for needle in (
+            "/fx 日汇",
+            "/fx 10000 日汇",
+            "/fx list",
+            "常用币种速览",
+            "金额换算",
+            "常用简称",
+            "多币种",
+        ):
+            self.assertNotIn(needle, reply)
+        self.assertEqual(source.calls, 0)
+
+        denied = await self.run_command(plugin, "fx 日汇")
+        self.assertIn("权限不足", denied)
+        self.assertIn("仅插件管理员可用", denied)
+        self.assertIn("发送 /fx help 查看当前可用的用法。", denied)
+        self.assertEqual(source.calls, 0)
+
+        for role, sender_id, admin in (
+            ("native", NATIVE_ADMIN_ID, True),
+            ("whitelist", ADMIN_WHITELIST_ID, False),
+        ):
+            with self.subTest(role=role):
+                admin_plugin, _, _ = self.build_plugin(config)
+                admin_reply = await self.run_command(
+                    admin_plugin, "fx help", sender_id=sender_id, admin=admin
+                )
+                self.assertEqual(admin_reply, plugin_main.HELP_TEXT)
+
+    async def test_allow_llm_tool_switch(self) -> None:
+        config = {"allow_llm_tool": False, "plugin_admin_ids": [ADMIN_WHITELIST_ID]}
+        plugin, source, _ = self.build_plugin(config)
+        func_tool = FakeFuncTool()
+        req = FakeProviderRequest(func_tool=func_tool, system_prompt="BASE")
+        await plugin.on_llm_request_guard(FakeEvent("hi", sender_id="user-a"), req)
+        self.assertEqual(func_tool.removed, ["query_boc_fx"])
+        self.assertEqual(req.system_prompt, "BASE")
+
+        denied = await plugin.query_boc_fx(
+            FakeEvent("hi", sender_id="user-a"), currencies="日汇"
+        )
+        self.assertEqual(
+            denied,
+            "权限不足：当前未向普通用户开放外汇牌价查询工具，仅插件管理员可用。",
+        )
+        denied_default = await plugin.query_boc_fx(
+            FakeEvent("hi", sender_id="user-a")
+        )
+        self.assertIn("权限不足", denied_default)
+        self.assertIn("仅插件管理员可用", denied_default)
+        self.assertEqual(source.calls, 0)
+
+        for role, sender_id, admin in (
+            ("native", NATIVE_ADMIN_ID, True),
+            ("whitelist", ADMIN_WHITELIST_ID, False),
+        ):
+            with self.subTest(role=role):
+                admin_plugin, admin_source, _ = self.build_plugin(config)
+                func_tool_admin = FakeFuncTool()
+                req_admin = FakeProviderRequest(func_tool=func_tool_admin)
+                await admin_plugin.on_llm_request_guard(
+                    FakeEvent("hi", sender_id=sender_id, admin=admin), req_admin
+                )
+                self.assertEqual(func_tool_admin.removed, [])
+                allowed = await admin_plugin.query_boc_fx(
+                    FakeEvent("hi", sender_id=sender_id, admin=admin),
+                    currencies="日汇",
+                )
+                self.assertIn("中国银行外汇牌价 · 日元 (JPY)", allowed)
+                self.assertEqual(admin_source.calls, 1)
+
+    async def test_command_switches_do_not_block_llm_tool(self) -> None:
+        config = {
+            "allow_cmd_overview": False,
+            "allow_cmd_single": False,
+            "allow_cmd_multi": False,
+            "allow_cmd_convert": False,
+            "allow_cmd_list": False,
+            "allow_cmd_help": False,
+            "allow_llm_tool": True,
+        }
+        plugin, source, _ = self.build_plugin(config)
+        func_tool = FakeFuncTool()
+        req = FakeProviderRequest(func_tool=func_tool)
+        await plugin.on_llm_request_guard(FakeEvent("hi"), req)
+        self.assertEqual(func_tool.removed, [])
+        allowed = await plugin.query_boc_fx(FakeEvent("hi"), currencies="日汇")
+        self.assertIn("中国银行外汇牌价 · 日元 (JPY)", allowed)
+        self.assertEqual(source.calls, 1)
+
+    async def test_enabled_switch_blocks_plugin_admins(self) -> None:
+        config = {"enabled": False, "plugin_admin_ids": [ADMIN_WHITELIST_ID]}
+        for role, sender_id, admin in (
+            ("native", NATIVE_ADMIN_ID, True),
+            ("whitelist", ADMIN_WHITELIST_ID, False),
+        ):
+            with self.subTest(role=role, action="command"):
+                plugin, source, _ = self.build_plugin(config)
+                reply = await self.run_command(
+                    plugin, "/fx help", sender_id=sender_id, admin=admin
+                )
+                self.assertIn("插件未启用", reply)
+                self.assertEqual(source.calls, 0)
+
+            with self.subTest(role=role, action="llm_guard"):
+                plugin, _, _ = self.build_plugin(config)
+                func_tool = FakeFuncTool()
+                await plugin.on_llm_request_guard(
+                    FakeEvent("hi", sender_id=sender_id, admin=admin),
+                    FakeProviderRequest(func_tool=func_tool),
+                )
+                self.assertEqual(func_tool.removed, ["query_boc_fx"])
+
+            with self.subTest(role=role, action="tool"):
+                plugin, source, _ = self.build_plugin(config)
+                reply = await plugin.query_boc_fx(
+                    FakeEvent("hi", sender_id=sender_id, admin=admin),
+                    currencies="日汇",
+                )
+                self.assertIn("插件未启用", reply)
+                self.assertEqual(source.calls, 0)
+
+
+# ---------------------------------------------------------------------------
 # 发布前静态检查
 # ---------------------------------------------------------------------------
 
@@ -1544,7 +2000,7 @@ class StaticReleaseChecksTest(unittest.TestCase):
         self.assertIn("外汇牌价", meta["short_desc"])
         self.assertIn("/fx", meta["short_desc"])
         self.assertIn("LLM 工具", meta["short_desc"])
-        self.assertEqual(meta["version"], "0.5.0")
+        self.assertEqual(meta["version"], "0.5.1")
         self.assertEqual(meta["author"], "Hikasa-aoyao")
         self.assertEqual(
             meta["repo"], "https://github.com/Hikasa-aoyao/astrbot_plugin_boc_fx"
@@ -1564,13 +2020,15 @@ class StaticReleaseChecksTest(unittest.TestCase):
             "query_boc_fx",
             "插件管理员",
             "内存缓存",
-            "0.5.0",
+            "0.5.1",
+            "普通用户",
+            "指令形态",
             "历史牌价",
             "走势分析",
         ):
             self.assertIn(keyword, desc)
 
-    def test_conf_schema_has_exactly_nine_items(self) -> None:
+    def test_conf_schema_has_exactly_sixteen_items(self) -> None:
         schema = json.loads(
             (ROOT / "_conf_schema.json").read_text(encoding="utf-8")
         )
@@ -1578,6 +2036,13 @@ class StaticReleaseChecksTest(unittest.TestCase):
             "enabled",
             "admin_only",
             "plugin_admin_ids",
+            "allow_cmd_overview",
+            "allow_cmd_single",
+            "allow_cmd_multi",
+            "allow_cmd_convert",
+            "allow_cmd_list",
+            "allow_cmd_help",
+            "allow_llm_tool",
             "currency_scope",
             "default_currencies",
             "include_cash_and_middle",
@@ -1586,11 +2051,19 @@ class StaticReleaseChecksTest(unittest.TestCase):
             "request_timeout_seconds",
         ]
         self.assertEqual(list(schema.keys()), expected_keys)
+        self.assertEqual(len(schema), 16)
 
         expected_types = {
             "enabled": "bool",
             "admin_only": "bool",
             "plugin_admin_ids": "list",
+            "allow_cmd_overview": "bool",
+            "allow_cmd_single": "bool",
+            "allow_cmd_multi": "bool",
+            "allow_cmd_convert": "bool",
+            "allow_cmd_list": "bool",
+            "allow_cmd_help": "bool",
+            "allow_llm_tool": "bool",
             "currency_scope": "string",
             "default_currencies": "list",
             "include_cash_and_middle": "bool",
@@ -1602,6 +2075,13 @@ class StaticReleaseChecksTest(unittest.TestCase):
             "enabled": True,
             "admin_only": False,
             "plugin_admin_ids": [],
+            "allow_cmd_overview": True,
+            "allow_cmd_single": True,
+            "allow_cmd_multi": True,
+            "allow_cmd_convert": True,
+            "allow_cmd_list": True,
+            "allow_cmd_help": True,
+            "allow_llm_tool": True,
             "currency_scope": "全部 45 币种",
             "default_currencies": [
                 "JPY",
@@ -1628,6 +2108,32 @@ class StaticReleaseChecksTest(unittest.TestCase):
                 self.assertGreaterEqual(len(item["hint"]), 15)
                 self.assertEqual(item.get("type"), expected_types[key])
                 self.assertEqual(item.get("default"), expected_defaults[key])
+
+        expected_switch_descriptions = {
+            "allow_cmd_overview": "普通用户可用：/fx（常用币种速览）",
+            "allow_cmd_single": "普通用户可用：/fx <单币种>（如 /fx 日汇）",
+            "allow_cmd_multi": "普通用户可用：/fx <多币种>（如 /fx 日汇 美汇）",
+            "allow_cmd_convert": "普通用户可用：/fx 金额换算（如 /fx 10000 日汇）",
+            "allow_cmd_list": "普通用户可用：/fx list（币种列表）",
+            "allow_cmd_help": "普通用户可用：/fx help（使用说明）",
+            "allow_llm_tool": "普通用户可用：LLM 对话工具（query_boc_fx）",
+        }
+        for key, description in expected_switch_descriptions.items():
+            with self.subTest(description=key):
+                self.assertEqual(schema[key]["description"], description)
+                self.assertIn("普通用户", schema[key]["hint"])
+                self.assertIn("插件管理员", schema[key]["hint"])
+
+        self.assertIn("plugin_admin_ids", schema["allow_cmd_overview"]["hint"])
+        self.assertIn("/fx 日汇", schema["allow_cmd_single"]["hint"])
+        self.assertIn("/fx 日汇 美汇", schema["allow_cmd_multi"]["hint"])
+        self.assertIn("外币交叉换算", schema["allow_cmd_convert"]["hint"])
+        self.assertIn("/fx list", schema["allow_cmd_list"]["hint"])
+        self.assertIn(
+            "只展示其当前被允许使用的指令", schema["allow_cmd_help"]["hint"]
+        )
+        self.assertIn("query_boc_fx", schema["allow_llm_tool"]["hint"])
+        self.assertIn("移除", schema["allow_llm_tool"]["hint"])
 
         self.assertEqual(
             schema["currency_scope"].get("options"),
@@ -1689,8 +2195,11 @@ class StaticReleaseChecksTest(unittest.TestCase):
 
         for name in ("metadata.yaml", "_conf_schema.json"):
             text = (ROOT / name).read_text(encoding="utf-8")
-            self.assertIsNone(
-                re.search(r"\b\d{5,}\b", text),
+            long_numbers = re.findall(r"\b\d{5,}\b", text)
+            unexpected = [number for number in long_numbers if number != "10000"]
+            self.assertEqual(
+                unexpected,
+                [],
                 f"{name} 中疑似包含私人账号/群号等长数字",
             )
 
